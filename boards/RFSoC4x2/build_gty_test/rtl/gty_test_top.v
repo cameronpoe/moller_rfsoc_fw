@@ -20,6 +20,30 @@
 //
 //   Two-channel buses on gty_trig: slice 0 / slice 1. Assumed slice 0 = X0Y4 (ch0) and
 //   slice 1 = X0Y7 (ch3), i.e. lowest site first. CHECK against the LOC lines in gty_trig's XDC.
+//
+//   gty_raw  : 2.5 Gb/s raw (no encoding), CPLL, 20 bits at 125 MHz, on X0Y5 (bank 128 ch1) and
+//              X0Y6 (bank 128 ch2). Samples the TI clock lane and SYNC lane like a logic analyzer:
+//              one bit = 400 ps, so one 250 MHz period = 10 bits.
+//              ch1 = lane 2 RX (250 MHz clock from the master) / lane 3 TX
+//              ch2 = lane 3 RX (SYNC from the master)          / lane 2 TX
+//              Assumed slice 0 = X0Y5 (ch1), slice 1 = X0Y6 (ch2). CHECK in the synthesized design.
+//
+//   gty_raw TX patterns (per slice, r_vio_txpat): 00 fake clock lane (1111100000), 01 Manchester
+//   PRBS-7 at 250 Mb/s (fake SYNC), 10 all zeros, 11 Manchester bursts (8 random words every 256,
+//   Manchester zeros between). Ignored while PRBS is selected.
+//   With the loopback plug: ch2 TX -> ch1 RX and ch1 TX -> ch2 RX, so slice 1 sends the fake
+//   clock (00) and slice 0 the fake SYNC (01 or 11).
+//
+//   gty_raw RX: per slice, the position (0..9) of the first rising edge in each word, and the edge
+//   slip summed over 1 s of the RX user clock (r_slip, signed). With rxcdrhold = 1 the RX samples on
+//   the local refclk, so for a clean 250 MHz clock lane:
+//       master offset vs local refclk (ppm) = -r_slip / 2500
+//   (2.5e9 bits/s; a positive slip means edges arrive later each word, i.e. the master is slower).
+//
+//   More clocks:
+//     raw_tx_usrclk2  125    gty_raw TX user clock (master X0Y5)
+//     raw_rx_usrclk2  125    gty_raw RX user clock = X0Y5 RXOUTCLKPMA; = local refclk x 0.8 when
+//                            the CDR is held, the master's clock when the CDR is free and locked
 // -------------------------------------------------------------------------------------------------
 module gty_test_top (
     // GTY reference clock, MGTREFCLK0_128 (AA33/AA34), 156.25 MHz
@@ -30,6 +54,11 @@ module gty_test_top (
     input  wire [1:0] gtyrxn_in,
     output wire [1:0] gtytxp_out,
     output wire [1:0] gtytxn_out,
+    // gty_raw serial pins (placed by gty_raw's own LOC constraints)
+    input  wire [1:0] raw_gtyrxp_in,
+    input  wire [1:0] raw_gtyrxn_in,
+    output wire [1:0] raw_gtytxp_out,
+    output wire [1:0] raw_gtytxn_out,
     // QSFP sideband (bank 66)
     output wire       qsfp_resetl,
     output wire       qsfp_lpmode,
@@ -80,7 +109,7 @@ module gty_test_top (
 
     // ---------------------------------------------------------------------------------------------
     // GTY reference clock
-    //   O     -> QPLL0 (gtrefclk00_in)
+    //   O     -> gty_trig QPLL0 (gtrefclk00_in) and gty_raw CPLLs (gtrefclk0_in), same quad
     //   ODIV2 -> BUFG_GT -> refclk_fabric, only so the frequency counter can measure it
     // ---------------------------------------------------------------------------------------------
     wire refclk;
@@ -447,6 +476,407 @@ module gty_test_top (
                   rxbyteisaligned[0], rxctrl3[1:0], rxctrl1[1:0], rxctrl0[1:0]}),
         .probe3 ({seq_err[1], code_err[1], rxprbserr[1], rxcommadet[1], rxbyterealign[1],
                   rxbyteisaligned[1], rxctrl3[9:8], rxctrl1[17:16], rxctrl0[17:16]})
+    );
+
+
+    // =============================================================================================
+    // gty_raw: 2.5 Gb/s raw, CPLL, X0Y5 (ch1) + X0Y6 (ch2)
+    // =============================================================================================
+
+    // ---------------------------------------------------------------------------------------------
+    // VIO controls for gty_raw (pl_clk0 domain, from vio_raw)
+    // ---------------------------------------------------------------------------------------------
+    wire       r_vio_reset_all;          // full gty_raw reset (CPLLs + both datapaths)
+    wire       r_vio_reset_rx_datapath;  // RX datapath reset (after loopback/polarity/CDR-hold changes)
+    wire [5:0] r_vio_loopback;           // 3 bits per channel, as for gty_trig
+    wire [1:0] r_vio_rxpolarity;
+    wire [1:0] r_vio_txpolarity;
+    wire [3:0] r_vio_prbssel;            // TX and RX, both channels: 0000 off, 0001 PRBS-7, ...
+    wire [1:0] r_vio_txprbsforceerr;
+    wire [1:0] r_vio_rxcdrhold;          // 1 = CDR frozen (sample on the local refclk)
+    wire       r_vio_cnt_reset;          // clears the PRBS error counters and the GT's PRBS counters
+    wire [3:0] r_vio_txpat;              // 2 bits per slice, see the header
+
+    // ---------------------------------------------------------------------------------------------
+    // gty_raw signals
+    // ---------------------------------------------------------------------------------------------
+    wire        raw_tx_usrclk2, raw_tx_active;
+    wire        raw_rx_usrclk2, raw_rx_active;
+    wire        raw_tx_done, raw_rx_done, raw_cdr_stable;
+    wire [1:0]  raw_cplllock, raw_gtpowergood;
+    wire [1:0]  raw_txpmaresetdone, raw_rxpmaresetdone, raw_txprgdivresetdone;
+    wire [1:0]  raw_rxcdrlock, raw_rxprbserr, raw_rxprbslocked;
+    wire [5:0]  raw_rxbufstatus;        // 3 bits per channel
+    wire [3:0]  raw_txbufstatus;        // 2 bits per channel
+    wire [39:0] raw_rxdata;             // 20 bits per channel, bit 0 received first
+    reg  [39:0] raw_txdata = 40'd0;     // 20 bits per channel, bit 0 sent first
+
+    // VIO controls moved into the gty_raw user-clock domains
+    wire [1:0] r_tx_polarity_s, r_tx_forceerr_s;
+    wire [3:0] r_tx_prbssel_s, r_txpat_s;
+    wire [1:0] r_rx_polarity_s;
+    wire [3:0] r_rx_prbssel_s;
+    wire       r_rx_cnt_reset_s;
+
+    xpm_cdc_array_single #(
+        .DEST_SYNC_FF  (4),
+        .SRC_INPUT_REG (1),
+        .WIDTH         (12)
+    ) u_raw_sync_to_tx (
+        .src_clk  (pl_clk0),
+        .src_in   ({r_vio_txpolarity, r_vio_txprbsforceerr, r_vio_prbssel, r_vio_txpat}),
+        .dest_clk (raw_tx_usrclk2),
+        .dest_out ({r_tx_polarity_s, r_tx_forceerr_s, r_tx_prbssel_s, r_txpat_s})
+    );
+
+    xpm_cdc_array_single #(
+        .DEST_SYNC_FF  (4),
+        .SRC_INPUT_REG (1),
+        .WIDTH         (7)
+    ) u_raw_sync_to_rx (
+        .src_clk  (pl_clk0),
+        .src_in   ({r_vio_rxpolarity, r_vio_prbssel, r_vio_cnt_reset}),
+        .dest_clk (raw_rx_usrclk2),
+        .dest_out ({r_rx_polarity_s, r_rx_prbssel_s, r_rx_cnt_reset_s})
+    );
+
+    // ---------------------------------------------------------------------------------------------
+    // GT wizard instance
+    // ---------------------------------------------------------------------------------------------
+    gty_raw u_gty_raw (
+        // user clocking: hold each BUFG_GT in reset until that direction's PMA reset is done
+        .gtwiz_userclk_tx_reset_in          (~&raw_txpmaresetdone),
+        .gtwiz_userclk_tx_srcclk_out        (),
+        .gtwiz_userclk_tx_usrclk_out        (),
+        .gtwiz_userclk_tx_usrclk2_out       (raw_tx_usrclk2),
+        .gtwiz_userclk_tx_active_out        (raw_tx_active),
+        .gtwiz_userclk_rx_reset_in          (~&raw_rxpmaresetdone),
+        .gtwiz_userclk_rx_srcclk_out        (),
+        .gtwiz_userclk_rx_usrclk_out        (),
+        .gtwiz_userclk_rx_usrclk2_out       (raw_rx_usrclk2),
+        .gtwiz_userclk_rx_active_out        (raw_rx_active),
+
+        // reset controller (it synchronizes these inputs internally)
+        .gtwiz_reset_clk_freerun_in         (clk_freerun),
+        .gtwiz_reset_all_in                 (por | r_vio_reset_all | ~pl_resetn0),
+        .gtwiz_reset_tx_pll_and_datapath_in (1'b0),
+        .gtwiz_reset_tx_datapath_in         (1'b0),
+        .gtwiz_reset_rx_pll_and_datapath_in (1'b0),
+        .gtwiz_reset_rx_datapath_in         (r_vio_reset_rx_datapath),
+        .gtwiz_reset_rx_cdr_stable_out      (raw_cdr_stable),
+        .gtwiz_reset_tx_done_out            (raw_tx_done),
+        .gtwiz_reset_rx_done_out            (raw_rx_done),
+
+        // data
+        .gtwiz_userdata_tx_in               (raw_txdata),
+        .gtwiz_userdata_rx_out              (raw_rxdata),
+
+        // CPLL reference and the CPLL calibration block's DRP clock (must be the free-run clock:
+        // the block assumes FREERUN_FREQUENCY = 31.25 MHz)
+        .gtrefclk0_in                       ({2{refclk}}),
+        .drpclk_in                          ({2{clk_freerun}}),
+        .cplllock_out                       (raw_cplllock),
+
+        // serial pins
+        .gtyrxn_in                          (raw_gtyrxn_in),
+        .gtyrxp_in                          (raw_gtyrxp_in),
+        .gtytxn_out                         (raw_gtytxn_out),
+        .gtytxp_out                         (raw_gtytxp_out),
+
+        // test controls
+        .loopback_in                        (r_vio_loopback),   // asynchronous in the GT
+        .rxcdrhold_in                       (r_vio_rxcdrhold),  // asynchronous in the GT (UG578); not
+                                                                // synced to raw_rx_usrclk2 so it also
+                                                                // takes effect while that clock is
+                                                                // stopped by an RX reset
+        .rxpolarity_in                      (r_rx_polarity_s),
+        .rxprbscntreset_in                  ({2{r_rx_cnt_reset_s}}),
+        .rxprbssel_in                       ({2{r_rx_prbssel_s}}),
+        .txpolarity_in                      (r_tx_polarity_s),
+        .txprbsforceerr_in                  (r_tx_forceerr_s),
+        .txprbssel_in                       ({2{r_tx_prbssel_s}}),
+
+        // status
+        .gtpowergood_out                    (raw_gtpowergood),
+        .rxbufstatus_out                    (raw_rxbufstatus),
+        .rxcdrlock_out                      (raw_rxcdrlock),
+        .rxpmaresetdone_out                 (raw_rxpmaresetdone),
+        .rxprbserr_out                      (raw_rxprbserr),
+        .rxprbslocked_out                   (raw_rxprbslocked),
+        .txbufstatus_out                    (raw_txbufstatus),
+        .txpmaresetdone_out                 (raw_txpmaresetdone),
+        .txprgdivresetdone_out              (raw_txprgdivresetdone)
+    );
+
+    // ---------------------------------------------------------------------------------------------
+    // gty_raw TX patterns (raw_tx_usrclk2). One 20-bit word = two 250 Mb/s symbols of 10 bits.
+    // Manchester: 1 = high then low, 0 = low then high (bit 0 of each symbol is sent first).
+    // ---------------------------------------------------------------------------------------------
+    localparam [9:0]  SYM_CLK  = 10'b1111100000;            // 5 low then 5 high = one 250 MHz period
+    localparam [9:0]  SYM_M1   = 10'b0000011111;            // Manchester 1
+    localparam [9:0]  SYM_M0   = 10'b1111100000;            // Manchester 0 (same as a clock period)
+
+    reg [6:0] tx_lfsr     = 7'h7F;                          // PRBS-7, x^7 + x^6 + 1, two bits/word
+    reg [7:0] raw_tx_slot = 8'd0;
+    wire [6:0] tx_lfsr1   = {tx_lfsr[5:0],  tx_lfsr[6]  ^ tx_lfsr[5]};
+    wire [6:0] tx_lfsr2   = {tx_lfsr1[5:0], tx_lfsr1[6] ^ tx_lfsr1[5]};
+    wire [19:0] w_clock   = {SYM_CLK, SYM_CLK};
+    wire [19:0] w_manch   = {(tx_lfsr1[6] ? SYM_M1 : SYM_M0), (tx_lfsr[6] ? SYM_M1 : SYM_M0)};
+    wire [19:0] w_mzero   = {SYM_M0, SYM_M0};
+
+    always @(posedge raw_tx_usrclk2) begin
+        raw_tx_slot <= raw_tx_slot + 8'd1;
+        tx_lfsr     <= tx_lfsr2;
+    end
+
+    genvar j;
+    generate
+        for (j = 0; j < 2; j = j + 1) begin : g_raw_tx
+            always @(posedge raw_tx_usrclk2) begin
+                case (r_txpat_s[2*j +: 2])
+                    2'b00:   raw_txdata[20*j +: 20] <= w_clock;
+                    2'b01:   raw_txdata[20*j +: 20] <= w_manch;
+                    2'b10:   raw_txdata[20*j +: 20] <= 20'd0;
+                    default: raw_txdata[20*j +: 20] <= (raw_tx_slot < 8'd8) ? w_manch : w_mzero;
+                endcase
+            end
+        end
+    endgenerate
+
+    // ---------------------------------------------------------------------------------------------
+    // gty_raw RX analysis (raw_rx_usrclk2), per slice:
+    //   rise    : 0->1 transitions in the word (bit k vs bit k-1; bit -1 = last bit of the previous word)
+    //   trans   : any transition in the word (ILA trigger for the SYNC lane)
+    //   ph      : position of the first rising edge, mod 10 (0..9); ph_ok = the word had one
+    //   slip    : sum over 1 s (125,000,000 words) of the change in ph, unwrapped to -5..+4 per word
+    // Pipeline: ph/ph_ok/trans lag raw_rxdata by 2 words.
+    // ---------------------------------------------------------------------------------------------
+    localparam [26:0] RAW_GATE_M1 = 27'd124999999;   // 1 s of raw_rx_usrclk2 (125 MHz), minus 1
+
+    wire [7:0]  raw_phase;               // {ph slice 1, ph slice 0}
+    wire [1:0]  raw_ph_ok, raw_trans;
+    wire [63:0] raw_slip_rx;             // 32 bits per slice, signed
+    wire [1:0]  raw_slip_new;
+    wire [63:0] raw_prbs_cnt;            // 32 bits per slice
+    wire        raw_prbs_en = raw_rx_active && (r_rx_prbssel_s != 4'd0);
+
+    generate
+        for (j = 0; j < 2; j = j + 1) begin : g_raw_rx
+            reg  [19:0] w      = 20'd0;
+            reg         pb     = 1'b0;   // last bit of the previous word
+            wire [19:0] prev   = {w[18:0], pb};
+            wire [19:0] rise   = w & ~prev;
+            wire        trans  = |(w ^ prev);
+
+            // first rising edge (lowest bit index = earliest in time)
+            reg  [4:0]  first;
+            reg         found;
+            integer     k;
+            always @* begin
+                first = 5'd0;
+                found = 1'b0;
+                for (k = 19; k >= 0; k = k - 1)
+                    if (rise[k]) begin
+                        first = k[4:0];
+                        found = 1'b1;
+                    end
+            end
+
+            reg  [3:0]  ph        = 4'd0;
+            reg         ph_ok     = 1'b0;
+            reg         trans_r   = 1'b0;
+            reg  [3:0]  ph_last   = 4'd0;
+            reg         have_last = 1'b0;
+            reg  [26:0] gate      = 27'd0;
+            reg  signed [31:0] acc  = 32'sd0;
+            reg  signed [31:0] slip = 32'sd0;
+            reg         slip_new  = 1'b0;
+
+            wire signed [5:0] d_raw = $signed({2'b00, ph}) - $signed({2'b00, ph_last});
+            wire signed [5:0] d     = (d_raw > 6'sd4)  ? d_raw - 6'sd10 :
+                                      (d_raw < -6'sd5) ? d_raw + 6'sd10 : d_raw;
+            wire signed [31:0] step = (ph_ok && have_last) ? $signed({{26{d[5]}}, d}) : 32'sd0;
+
+            always @(posedge raw_rx_usrclk2) begin
+                // stage 1: register the word
+                w  <= raw_rxdata[20*j +: 20];
+                pb <= w[19];
+
+                // stage 2: edge position
+                ph_ok   <= found;
+                trans_r <= trans;
+                if (found)
+                    ph <= (first >= 5'd10) ? first[3:0] - 4'd10 : first[3:0];
+
+                // stage 3: unwrap and sum over the gate
+                slip_new <= 1'b0;
+                if (!raw_rx_active) begin
+                    have_last <= 1'b0;
+                    acc       <= 32'sd0;
+                    gate      <= 27'd0;
+                end else begin
+                    if (ph_ok) begin
+                        ph_last   <= ph;
+                        have_last <= 1'b1;
+                    end
+                    if (gate == RAW_GATE_M1) begin
+                        gate     <= 27'd0;
+                        slip     <= acc + step;
+                        acc      <= 32'sd0;
+                        slip_new <= 1'b1;
+                    end else begin
+                        gate     <= gate + 27'd1;
+                        acc      <= acc + step;
+                    end
+                end
+            end
+
+            assign raw_phase[4*j +: 4]     = ph;
+            assign raw_ph_ok[j]            = ph_ok;
+            assign raw_trans[j]            = trans_r;
+            assign raw_slip_rx[32*j +: 32] = slip;
+            assign raw_slip_new[j]         = slip_new;
+
+            sat_counter u_raw_prbs_cnt (
+                .clk (raw_rx_usrclk2), .rst (r_rx_cnt_reset_s), .inc (raw_prbs_en & raw_rxprbserr[j]),
+                .count (raw_prbs_cnt[32*j +: 32]));
+        end
+    endgenerate
+
+    // PRBS error counters -> pl_clk0 (Gray code: they only count up by 1)
+    wire [63:0] r_prbs_err;
+    generate
+        for (j = 0; j < 2; j = j + 1) begin : g_raw_err_cdc
+            xpm_cdc_gray #(
+                .DEST_SYNC_FF (4),
+                .REG_OUTPUT   (1),
+                .WIDTH        (32)
+            ) u_cdc (
+                .src_clk      (raw_rx_usrclk2),
+                .src_in_bin   (raw_prbs_cnt[32*j +: 32]),
+                .dest_clk     (pl_clk0),
+                .dest_out_bin (r_prbs_err[32*j +: 32])
+            );
+        end
+    endgenerate
+
+    // Slip per second -> pl_clk0 (handshake: the value jumps, so Gray code won't do)
+    wire [63:0] r_slip;
+    generate
+        for (j = 0; j < 2; j = j + 1) begin : g_raw_slip_cdc
+            reg  [31:0] hs_data = 32'd0;
+            reg         hs_send = 1'b0;
+            wire        hs_rcv;
+            wire        hs_req;
+            wire [31:0] hs_out;
+            reg  [31:0] slip_pl = 32'd0;
+
+            always @(posedge raw_rx_usrclk2) begin
+                if (raw_slip_new[j] && !hs_send && !hs_rcv) begin
+                    hs_data <= raw_slip_rx[32*j +: 32];
+                    hs_send <= 1'b1;
+                end else if (hs_rcv) begin
+                    hs_send <= 1'b0;
+                end
+            end
+
+            xpm_cdc_handshake #(
+                .DEST_EXT_HSK (0),
+                .DEST_SYNC_FF (4),
+                .SRC_SYNC_FF  (4),
+                .WIDTH        (32)
+            ) u_hs (
+                .src_clk  (raw_rx_usrclk2),
+                .src_in   (hs_data),
+                .src_send (hs_send),
+                .src_rcv  (hs_rcv),
+                .dest_clk (pl_clk0),
+                .dest_req (hs_req),
+                .dest_ack (1'b0),
+                .dest_out (hs_out)
+            );
+
+            always @(posedge pl_clk0)
+                if (hs_req)
+                    slip_pl <= hs_out;
+
+            assign r_slip[32*j +: 32] = slip_pl;
+        end
+    endgenerate
+
+    // ---------------------------------------------------------------------------------------------
+    // gty_raw frequency counters
+    // ---------------------------------------------------------------------------------------------
+    wire [31:0] f_raw_txusr, f_raw_rxusr;
+
+    freq_counter #(.GATE (125000000)) u_f_raw_txusr (.ref_clk (pl_clk0), .meas_clk (raw_tx_usrclk2), .freq (f_raw_txusr));
+    freq_counter #(.GATE (125000000)) u_f_raw_rxusr (.ref_clk (pl_clk0), .meas_clk (raw_rx_usrclk2), .freq (f_raw_rxusr));
+
+    // ---------------------------------------------------------------------------------------------
+    // gty_raw status into pl_clk0
+    // ---------------------------------------------------------------------------------------------
+    wire [6:0] r_core;        // {rx_active, tx_active, cdr_stable, rx_done, tx_done, cplllock[1:0]}
+    wire [1:0] r_powergood;
+    wire [5:0] r_pmadone;     // {txprgdivresetdone[1:0], rxpmaresetdone[1:0], txpmaresetdone[1:0]}
+    wire [1:0] r_cdrlock;
+    wire [1:0] r_prbslocked;
+    wire [5:0] r_rxbuf;
+    wire [3:0] r_txbuf;
+    wire [7:0] r_phase;       // {ph slice 1, ph slice 0}: live, for a quick look only
+
+    sync_bits #(.W (7)) u_r_core  (.clk (pl_clk0),
+        .d ({raw_rx_active, raw_tx_active, raw_cdr_stable, raw_rx_done, raw_tx_done, raw_cplllock}), .q (r_core));
+    sync_bits #(.W (2)) u_r_pg    (.clk (pl_clk0), .d (raw_gtpowergood), .q (r_powergood));
+    sync_bits #(.W (6)) u_r_pma   (.clk (pl_clk0),
+        .d ({raw_txprgdivresetdone, raw_rxpmaresetdone, raw_txpmaresetdone}), .q (r_pmadone));
+    sync_bits #(.W (2)) u_r_cdr   (.clk (pl_clk0), .d (raw_rxcdrlock),    .q (r_cdrlock));
+    sync_bits #(.W (2)) u_r_prbsl (.clk (pl_clk0), .d (raw_rxprbslocked), .q (r_prbslocked));
+    sync_bits #(.W (6)) u_r_rxbuf (.clk (pl_clk0), .d (raw_rxbufstatus),  .q (r_rxbuf));
+    sync_bits #(.W (4)) u_r_txbuf (.clk (pl_clk0), .d (raw_txbufstatus),  .q (r_txbuf));
+    sync_bits #(.W (8)) u_r_phase (.clk (pl_clk0), .d (raw_phase),        .q (r_phase));
+
+    // ---------------------------------------------------------------------------------------------
+    // VIO for gty_raw (pl_clk0)
+    // ---------------------------------------------------------------------------------------------
+    vio_raw u_vio_raw (
+        .clk        (pl_clk0),
+        .probe_in0  (r_core),
+        .probe_in1  (r_powergood),
+        .probe_in2  (r_pmadone),
+        .probe_in3  (r_cdrlock),
+        .probe_in4  (r_prbslocked),
+        .probe_in5  (r_rxbuf),
+        .probe_in6  (r_txbuf),
+        .probe_in7  (r_phase),
+        .probe_in8  (f_raw_txusr),
+        .probe_in9  (f_raw_rxusr),
+        .probe_in10 (r_prbs_err[31:0]),   // PRBS errors, slice 0
+        .probe_in11 (r_prbs_err[63:32]),  // PRBS errors, slice 1
+        .probe_in12 (r_slip[31:0]),       // edge slip per second, slice 0 (signed)
+        .probe_in13 (r_slip[63:32]),      // edge slip per second, slice 1 (signed)
+        .probe_out0 (r_vio_reset_all),
+        .probe_out1 (r_vio_reset_rx_datapath),
+        .probe_out2 (r_vio_loopback),
+        .probe_out3 (r_vio_rxpolarity),
+        .probe_out4 (r_vio_txpolarity),
+        .probe_out5 (r_vio_prbssel),
+        .probe_out6 (r_vio_txprbsforceerr),
+        .probe_out7 (r_vio_rxcdrhold),
+        .probe_out8 (r_vio_cnt_reset),
+        .probe_out9 (r_vio_txpat)
+    );
+
+    // ---------------------------------------------------------------------------------------------
+    // ILA on the raw RX words (raw_rx_usrclk2)
+    //   probe0/1: raw 20-bit words, slice 0 / slice 1 (bit 0 = earliest)
+    //   probe2/3 per slice: {prbserr, trans, ph_ok, ph[3:0]}  (these lag probe0/1 by 2 words)
+    // ---------------------------------------------------------------------------------------------
+    ila_raw u_ila_raw (
+        .clk    (raw_rx_usrclk2),
+        .probe0 (raw_rxdata[19:0]),
+        .probe1 (raw_rxdata[39:20]),
+        .probe2 ({raw_rxprbserr[0], raw_trans[0], raw_ph_ok[0], raw_phase[3:0]}),
+        .probe3 ({raw_rxprbserr[1], raw_trans[1], raw_ph_ok[1], raw_phase[7:4]})
     );
 
 endmodule
