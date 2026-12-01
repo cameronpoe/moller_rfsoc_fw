@@ -1,65 +1,50 @@
 `timescale 1ns / 1ps
 // -------------------------------------------------------------------------------------------------
-// ti_test_top.v: RFSoC4x2 QSFP / GTY bank 128 test
+// ti_test_top: RFSoC4x2 as a TI slave (JLab TI node, step 2b)
 //
-//   gty_trig : 1.25 Gb/s 8b/10b, QPLL0, on X0Y4 (bank 128 ch0) and X0Y7 (bank 128 ch3)
-//              ch0 = lane 1 TX (status back to the master) / lane 4 RX
-//              ch3 = lane 1 RX (trigger from the master)   / lane 4 TX
+// QSFP lanes (GTY bank 128; see notes for the full map):
+//   lane 1 trigger  : RX ch3 (X0Y7) + status TX ch0 (X0Y4)   -> gty_ti, inside the TI core
+//   lane 4 FM       : RX ch0 + TX ch3 (same two channels)      -> gty_ti, unused
+//   lane 2 clock    : RX ch1 (X0Y5)                            -> gty_raw slice 0
+//   lane 3 SYNC     : RX ch2 (X0Y6)                            -> gty_raw slice 1 -> sync_sampler
 //
-//   Both channels transmit the same test pattern: one K28.5 comma word every 256 words, and a
-//   16-bit counter in the other 255. Each receiver checks the counter (seq_err), counts 8b/10b code
-//   errors (code_err), and counts PRBS errors while PRBS mode is on.
+// Clocks
+//   pl_clk0         125 MHz  PS. AXI-Lite to the TI registers (CLKReg), VIO, frequency-counter gate.
+//                            build_mts also runs its AXI control and DMA on pl_clk0.
+//   clk_freerun     31.25    pl_clk0 / 4 (BUFGCE_DIV): GT reset controllers, TI ClkPrg (as JLab)
+//   raw_rx_usrclk2  125      gty_raw RX user clock = recovered from the CLOCK lane (RX master X0Y5)
+//   clk250          250      MMCM(raw_rx_usrclk2 x8 / 4) -> BUFGCE_DIV /1: TI CLK250
+//   clk625          62.5     same MMCM output -> BUFGCE_DIV /4, CLR = tcsout[16]: TI CLK625
+//                            (both mirror JLab system_top.sv; CLR lets the TI's CLKRESET align it)
+//   ti_clkrcvd      62.5     trigger-lane recovered clock out of the TI core (measured only)
 //
-//   Clocks:
-//     pl_clk0       125 MHz  PS; VIO, frequency-counter gate
-//     clk_freerun   31.25    pl_clk0 / 4 (BUFGCE_DIV); wizard reset controller (same as JLab)
-//     refclk_fabric 156.25   GTY refclk (ODIV2 -> BUFG_GT), only for measuring it
-//     tx_usrclk2    62.5     GT TX user clock (master X0Y4)
-//     rx_usrclk2    62.5     GT RX user clock = X0Y7 recovered clock (RX master); data ILA, MMCM input
-//     clk250/clk62  250/62.5 MMCM on rx_usrclk2 (what the TI core will use in step 2)
+// Why CLK250 comes from the clock lane and not the trigger lane: TI software resets the trigger
+// MGT (TI reset reg bit 10/22, e.g. tipusResetMGT), and TrgMGT1L releases that reset with logic
+// clocked by Clk250/Clk625. A CLK250 recovered from the trigger GT would stop during the reset and
+// the node would hang. On MOLLERADC the clock lane feeds the LMK, which JLab never resets; gty_raw
+// plays that role here. Nothing in the TI core can reset gty_raw.
 //
-//   Two-channel buses on gty_trig: slice 0 / slice 1. Assumed slice 0 = X0Y4 (ch0) and
-//   slice 1 = X0Y7 (ch3), i.e. lowest site first. CHECK against the LOC lines in gty_trig's XDC.
-//
-//   gty_raw  : 2.5 Gb/s raw (no encoding), CPLL, 20 bits at 125 MHz, on X0Y5 (bank 128 ch1) and
-//              X0Y6 (bank 128 ch2). Samples the TI clock lane and SYNC lane like a logic analyzer:
-//              one bit = 400 ps, so one 250 MHz period = 10 bits.
-//              ch1 = lane 2 RX (250 MHz clock from the master) / lane 3 TX
-//              ch2 = lane 3 RX (SYNC from the master)          / lane 2 TX
-//              Assumed slice 0 = X0Y5 (ch1), slice 1 = X0Y6 (ch2). CHECK in the synthesized design.
-//
-//   gty_raw TX patterns (per slice, r_vio_txpat): 00 fake clock lane (1111100000), 01 Manchester
-//   PRBS-7 at 250 Mb/s (fake SYNC), 10 all zeros, 11 Manchester bursts (8 random words every 256,
-//   Manchester zeros between). Ignored while PRBS is selected.
-//   With the loopback plug: ch2 TX -> ch1 RX and ch1 TX -> ch2 RX, so slice 1 sends the fake
-//   clock (00) and slice 0 the fake SYNC (01 or 11).
-//
-//   gty_raw RX: per slice, the position (0..9) of the first rising edge in each word, and the edge
-//   slip summed over 1 s of the RX user clock (r_slip, signed). With rxcdrhold = 1 the RX samples on
-//   the local refclk, so for a clean 250 MHz clock lane:
-//       master offset vs local refclk (ppm) = -r_slip / 2500
-//   (2.5e9 bits/s; a positive slip means edges arrive later each word, i.e. the master is slower).
-//
-//   More clocks:
-//     raw_tx_usrclk2  125    gty_raw TX user clock (master X0Y5)
-//     raw_rx_usrclk2  125    gty_raw RX user clock = X0Y5 RXOUTCLKPMA; = local refclk x 0.8 when
-//                            the CDR is held, the master's clock when the CDR is free and locked
+// Limitations of this build (see notes, step 2a):
+//   * gty_ti TX runs from QPLL0 on the free-running Si5395, not locked to the master, so the
+//     status TX FIFO (fifoSyncDistr) slips: use the no-slave readout list on the master.
+//   * sync_sampler's clock crossing latency may change by +-1 clk250 per reset.
+//   * The TI C2H stream (block data) only goes to an ILA; s_axis_c2h_tready = ~vio_c2h_hold.
 // -------------------------------------------------------------------------------------------------
 module ti_test_top (
-    // GTY reference clock, MGTREFCLK0_128 (AA33/AA34), 156.25 MHz
+    // GTY reference clock (MGTREFCLK0_128, 156.25 MHz)
     input  wire       gty_refclk_p,
     input  wire       gty_refclk_n,
-    // GTY serial pins (placed by gty_trig's own LOC constraints)
-    input  wire [1:0] gtyrxp_in,
+    // gty_ti serial pins: [0] = ch0 (X0Y4), [1] = ch3 (X0Y7)
+    input  wire [1:0] gtyrxp_in,      // [1] trigger from master, [0] lane 4 (unused)
     input  wire [1:0] gtyrxn_in,
-    output wire [1:0] gtytxp_out,
+    output wire [1:0] gtytxp_out,     // [0] status to master, [1] lane 4 (idle 0x50BC)
     output wire [1:0] gtytxn_out,
-    // gty_raw serial pins (placed by gty_raw's own LOC constraints)
+    // gty_raw serial pins: [0] = ch1 (X0Y5, clock lane), [1] = ch2 (X0Y6, SYNC lane)
     input  wire [1:0] raw_gtyrxp_in,
     input  wire [1:0] raw_gtyrxn_in,
-    output wire [1:0] raw_gtytxp_out,
+    output wire [1:0] raw_gtytxp_out, // unused lanes: send zeros
     output wire [1:0] raw_gtytxn_out,
-    // QSFP sideband (bank 66)
+    // QSFP sideband
     output wire       qsfp_resetl,
     output wire       qsfp_lpmode,
     output wire       qsfp_modsell,
@@ -68,25 +53,55 @@ module ti_test_top (
 );
 
     // ---------------------------------------------------------------------------------------------
-    // QSFP module control: out of reset, high-power mode, selected (for I2C later)
+    // QSFP module control: out of reset, high-power mode, selected (for I2C)
     // ---------------------------------------------------------------------------------------------
     assign qsfp_resetl  = 1'b1;
     assign qsfp_lpmode  = 1'b0;
     assign qsfp_modsell = 1'b0;
 
     // ---------------------------------------------------------------------------------------------
-    // PS block design
+    // PS block design: pl_clk0, resets, and an AXI4-Lite master (HPM0_LPD) for the TI registers
+    // at 0x8001_0000, the address JLab's moller_ti.h uses.
     // ---------------------------------------------------------------------------------------------
-    wire pl_clk0;     // 125 MHz, already on a BUFG inside the PS block
-    wire pl_resetn0;
+    wire        pl_clk0;
+    wire        pl_resetn0;
+    wire        axi_aresetn;
+
+    wire [31:0] ti_awaddr, ti_wdata, ti_araddr, ti_rdata;
+    wire [2:0]  ti_awprot, ti_arprot;
+    wire [3:0]  ti_wstrb;
+    wire [1:0]  ti_bresp, ti_rresp;
+    wire        ti_awvalid, ti_awready, ti_wvalid, ti_wready, ti_bvalid, ti_bready;
+    wire        ti_arvalid, ti_arready, ti_rvalid, ti_rready;
 
     ti_test_wrapper u_ps (
-        .pl_clk0    (pl_clk0),
-        .pl_resetn0 (pl_resetn0)
+        .pl_clk0          (pl_clk0),
+        .pl_resetn0       (pl_resetn0),
+        .axi_aresetn      (axi_aresetn),
+        .M_AXI_TI_awaddr  (ti_awaddr),
+        .M_AXI_TI_awprot  (ti_awprot),
+        .M_AXI_TI_awvalid (ti_awvalid),
+        .M_AXI_TI_awready (ti_awready),
+        .M_AXI_TI_wdata   (ti_wdata),
+        .M_AXI_TI_wstrb   (ti_wstrb),
+        .M_AXI_TI_wvalid  (ti_wvalid),
+        .M_AXI_TI_wready  (ti_wready),
+        .M_AXI_TI_bresp   (ti_bresp),
+        .M_AXI_TI_bvalid  (ti_bvalid),
+        .M_AXI_TI_bready  (ti_bready),
+        .M_AXI_TI_araddr  (ti_araddr),
+        .M_AXI_TI_arprot  (ti_arprot),
+        .M_AXI_TI_arvalid (ti_arvalid),
+        .M_AXI_TI_arready (ti_arready),
+        .M_AXI_TI_rdata   (ti_rdata),
+        .M_AXI_TI_rresp   (ti_rresp),
+        .M_AXI_TI_rvalid  (ti_rvalid),
+        .M_AXI_TI_rready  (ti_rready)
     );
 
     // ---------------------------------------------------------------------------------------------
-    // Free-running clock for the wizard: 125 / 4 = 31.25 MHz, plus a ~1 ms power-on reset
+    // Free-running clock for the GT reset controllers and TI ClkPrg: 125 / 4 = 31.25 MHz,
+    // plus a ~1 ms power-on reset
     // ---------------------------------------------------------------------------------------------
     wire clk_freerun;
 
@@ -108,9 +123,8 @@ module ti_test_top (
     end
 
     // ---------------------------------------------------------------------------------------------
-    // GTY reference clock
-    //   O     -> gty_trig QPLL0 (gtrefclk00_in) and gty_raw CPLLs (gtrefclk0_in), same quad
-    //   ODIV2 -> BUFG_GT -> refclk_fabric, only so the frequency counter can measure it
+    // GTY reference clock, shared by gty_ti (QPLL0, inside the TI core) and gty_raw (CPLLs)
+    //   ODIV2 -> BUFG_GT -> refclk_fabric, only for the frequency counter
     // ---------------------------------------------------------------------------------------------
     wire refclk;
     wire refclk_odiv2;
@@ -134,415 +148,36 @@ module ti_test_top (
         .CEMASK  (1'b0),
         .CLR     (1'b0),
         .CLRMASK (1'b0),
-        .DIV     (3'd0),                // divide by 1
+        .DIV     (3'd0),
         .O       (refclk_fabric)
     );
 
     // ---------------------------------------------------------------------------------------------
-    // VIO controls (pl_clk0 domain)
+    // VIO controls (pl_clk0 domain; outputs reset to 0 on every bitstream load)
     // ---------------------------------------------------------------------------------------------
-    wire       vio_reset_all;           // full GT reset (PLL + both datapaths)
-    wire       vio_reset_rx_datapath;   // RX datapath reset (use after changing loopback/polarity)
-    wire [5:0] vio_loopback;            // 3 bits per channel: 000 normal, 001 near-end PCS, 010 near-end PMA
-    wire [1:0] vio_rxpolarity;
-    wire [1:0] vio_txpolarity;
-    wire [3:0] vio_prbssel;             // same for TX and RX, both channels: 0000 off, 0001 PRBS-7, ...
-    wire [1:0] vio_txprbsforceerr;      // while high: forces errors into the TX PRBS stream
-    wire [1:0] vio_rxcdrhold;
-    wire       vio_cnt_reset;           // clears the error counters and the GT's PRBS counters
+    wire       vio_raw_reset_all;    // full gty_raw reset (stops clk250 while it runs)
+    wire       vio_raw_reset_rx;     // gty_raw RX datapath reset
+    wire [1:0] vio_raw_rxcdrhold;    // keep 0 on slice 0: clk250 must follow the master
     wire       vio_mmcm_reset;
+    wire       vio_c2h_hold;         // 1 = s_axis_c2h_tready low (TI block data held back)
+    wire       vio_sync_align;       // rising edge = sync_sampler re-acquire
+    wire [5:0] vio_raw_loopback;     // 3 bits per gty_raw slice (000 = normal)
 
     // ---------------------------------------------------------------------------------------------
-    // gty_trig signals
+    // gty_raw: clock lane (slice 0) and SYNC lane (slice 1), 2.5 Gb/s raw, 20 bits at 125 MHz.
+    // Both RX slices are clocked by X0Y5's RXOUTCLKPMA (clock lane); slice 1 crosses into it through
+    // its RX elastic buffer.
     // ---------------------------------------------------------------------------------------------
-    wire        tx_usrclk2, tx_active;
-    wire        rx_usrclk2, rx_active;
-    wire        tx_done, rx_done, cdr_stable, qpll0lock;
-    wire [1:0]  gtpowergood, txpmaresetdone, rxpmaresetdone;
-    wire [1:0]  rxbyteisaligned, rxbyterealign, rxcommadet, rxcdrlock, rxprbserr, rxprbslocked;
-    wire [5:0]  rxbufstatus;            // 3 bits per channel
-    wire [3:0]  txbufstatus;            // 2 bits per channel
-    wire [31:0] rxdata;                 // 16 bits per channel
-    wire [31:0] rxctrl0;                // per channel [15:0]: [1:0] = char-is-K
-    wire [31:0] rxctrl1;                // per channel [15:0]: [1:0] = disparity error
-    wire [15:0] rxctrl2;                // per channel [7:0]:  [1:0] = char-is-comma
-    wire [15:0] rxctrl3;                // per channel [7:0]:  [1:0] = not-in-table
-    reg  [31:0] txdata  = 32'd0;
-    reg  [15:0] txctrl2 = 16'd0;        // per channel [7:0]: [1:0] = char-is-K
+    wire        raw_tx_usrclk2, raw_rx_usrclk2;
+    wire        raw_tx_active, raw_rx_active;
+    wire        raw_cdr_stable, raw_tx_done, raw_rx_done;
+    wire [39:0] raw_rxdata;
+    wire [1:0]  raw_cplllock, raw_gtpowergood, raw_rxcdrlock;
+    wire [1:0]  raw_rxpmaresetdone, raw_txpmaresetdone, raw_txprgdivresetdone;
+    wire [1:0]  raw_rxprbserr, raw_rxprbslocked;
+    wire [5:0]  raw_rxbufstatus;
+    wire [3:0]  raw_txbufstatus;
 
-    // VIO controls moved into the GT user-clock domains they belong to
-    wire [1:0] tx_polarity_s, tx_forceerr_s;
-    wire [3:0] tx_prbssel_s;
-    wire [1:0] rx_polarity_s, rx_cdrhold_s;
-    wire [3:0] rx_prbssel_s;
-    wire       rx_cnt_reset_s;
-
-    xpm_cdc_array_single #(
-        .DEST_SYNC_FF  (4),
-        .SRC_INPUT_REG (1),
-        .WIDTH         (8)
-    ) u_sync_to_tx (
-        .src_clk  (pl_clk0),
-        .src_in   ({vio_txpolarity, vio_txprbsforceerr, vio_prbssel}),
-        .dest_clk (tx_usrclk2),
-        .dest_out ({tx_polarity_s, tx_forceerr_s, tx_prbssel_s})
-    );
-
-    xpm_cdc_array_single #(
-        .DEST_SYNC_FF  (4),
-        .SRC_INPUT_REG (1),
-        .WIDTH         (9)
-    ) u_sync_to_rx (
-        .src_clk  (pl_clk0),
-        .src_in   ({vio_rxpolarity, vio_rxcdrhold, vio_prbssel, vio_cnt_reset}),
-        .dest_clk (rx_usrclk2),
-        .dest_out ({rx_polarity_s, rx_cdrhold_s, rx_prbssel_s, rx_cnt_reset_s})
-    );
-
-    // ---------------------------------------------------------------------------------------------
-    // GT wizard instance
-    // ---------------------------------------------------------------------------------------------
-    gty_trig u_gty_trig (
-        // user clocking: hold each BUFG_GT in reset until that direction's PMA reset is done
-        .gtwiz_userclk_tx_reset_in          (~&txpmaresetdone),
-        .gtwiz_userclk_tx_usrclk2_out       (tx_usrclk2),
-        .gtwiz_userclk_tx_active_out        (tx_active),
-        .gtwiz_userclk_rx_reset_in          (~&rxpmaresetdone),
-        .gtwiz_userclk_rx_usrclk2_out       (rx_usrclk2),
-        .gtwiz_userclk_rx_active_out        (rx_active),
-
-        // reset controller (it synchronizes these inputs internally)
-        .gtwiz_reset_clk_freerun_in         (clk_freerun),
-        .gtwiz_reset_all_in                 (por | vio_reset_all | ~pl_resetn0),
-        .gtwiz_reset_tx_pll_and_datapath_in (1'b0),
-        .gtwiz_reset_tx_datapath_in         (1'b0),
-        .gtwiz_reset_rx_pll_and_datapath_in (1'b0),
-        .gtwiz_reset_rx_datapath_in         (vio_reset_rx_datapath),
-        .gtwiz_reset_rx_cdr_stable_out      (cdr_stable),
-        .gtwiz_reset_tx_done_out            (tx_done),
-        .gtwiz_reset_rx_done_out            (rx_done),
-
-        // data
-        .gtwiz_userdata_tx_in               (txdata),
-        .gtwiz_userdata_rx_out              (rxdata),
-
-        // QPLL0 (common block inside the core)
-        .gtrefclk00_in                      (refclk),
-        .qpll0lock_out                      (qpll0lock),
-
-        // serial pins
-        .gtyrxn_in                          (gtyrxn_in),
-        .gtyrxp_in                          (gtyrxp_in),
-        .gtytxn_out                         (gtytxn_out),
-        .gtytxp_out                         (gtytxp_out),
-
-        // test controls
-        .loopback_in                        (vio_loopback),   // asynchronous in the GT
-        .rxcdrhold_in                       (rx_cdrhold_s),
-        .rxpolarity_in                      (rx_polarity_s),
-        .rxprbscntreset_in                  ({2{rx_cnt_reset_s}}),
-        .rxprbssel_in                       ({2{rx_prbssel_s}}),
-        .txpolarity_in                      (tx_polarity_s),
-        .txprbsforceerr_in                  (tx_forceerr_s),
-        .txprbssel_in                       ({2{tx_prbssel_s}}),
-
-        // 8b/10b control
-        .txctrl0_in                         (32'd0),          // no forced disparity
-        .txctrl1_in                         (32'd0),
-        .txctrl2_in                         (txctrl2),        // char-is-K
-        .rxctrl0_out                        (rxctrl0),
-        .rxctrl1_out                        (rxctrl1),
-        .rxctrl2_out                        (rxctrl2),
-        .rxctrl3_out                        (rxctrl3),
-        .tx8b10ben_in                       (2'b11),          // 8b/10b on, both channels
-        .rx8b10ben_in                       (2'b11),
-        .rxcommadeten_in                    (2'b11),          // comma detection on
-        .rxpcommaalignen_in                 (2'b11),          // align on plus comma
-        .rxmcommaalignen_in                 (2'b11),          // align on minus comma
-
-        // status
-        .gtpowergood_out                    (gtpowergood),
-        .rxbufstatus_out                    (rxbufstatus),
-        .rxbyteisaligned_out                (rxbyteisaligned),
-        .rxbyterealign_out                  (rxbyterealign),
-        .rxcdrlock_out                      (rxcdrlock),
-        .rxcommadet_out                     (rxcommadet),
-        .rxpmaresetdone_out                 (rxpmaresetdone),
-        .rxprbserr_out                      (rxprbserr),
-        .rxprbslocked_out                   (rxprbslocked),
-        .txbufstatus_out                    (txbufstatus),
-        .txpmaresetdone_out                 (txpmaresetdone)
-    );
-
-    // ---------------------------------------------------------------------------------------------
-    // TX pattern (both channels): slot 0 = {D5.6, K28.5}, slots 1..255 = 16-bit counter
-    // Ignored by the GT while PRBS is selected.
-    // ---------------------------------------------------------------------------------------------
-    reg [7:0]  tx_slot = 8'd0;
-    reg [15:0] tx_cnt  = 16'd0;
-
-    always @(posedge tx_usrclk2) begin
-        tx_slot <= tx_slot + 8'd1;
-        if (tx_slot == 8'd0) begin
-            txdata  <= {2{16'hC5BC}};          // K28.5 (0xBC) in the low byte
-            txctrl2 <= {2{8'b0000_0001}};      // low byte is a K character
-        end else begin
-            txdata  <= {2{tx_cnt}};
-            txctrl2 <= 16'd0;
-            tx_cnt  <= tx_cnt + 16'd1;
-        end
-    end
-
-    // ---------------------------------------------------------------------------------------------
-    // RX checking (rx_usrclk2 domain), per channel slice
-    // ---------------------------------------------------------------------------------------------
-    wire        rx_check_en = rx_active && (rx_prbssel_s == 4'd0);
-    wire        rx_prbs_en  = rx_active && (rx_prbssel_s != 4'd0);
-    wire [1:0]  seq_err, code_err;
-    wire [63:0] seq_cnt, code_cnt, prbs_cnt;    // 32 bits per channel
-
-    genvar i;
-    generate
-        for (i = 0; i < 2; i = i + 1) begin : g_rx
-            wire [15:0] d       = rxdata [16*i +: 16];
-            wire [1:0]  is_k    = rxctrl0[16*i +: 2];
-            wire [1:0]  disperr = rxctrl1[16*i +: 2];
-            wire [1:0]  nit     = rxctrl3[8*i  +: 2];
-
-            reg  [15:0] prev      = 16'd0;
-            reg         have_prev = 1'b0;
-            reg         s_err     = 1'b0;
-            reg         c_err     = 1'b0;
-
-            always @(posedge rx_usrclk2) begin
-                s_err <= 1'b0;
-                c_err <= 1'b0;
-                if (!rx_check_en || !rxbyteisaligned[i]) begin
-                    have_prev <= 1'b0;
-                end else begin
-                    c_err <= |{disperr, nit};
-                    if (is_k == 2'b00) begin                 // data word: must be previous + 1
-                        s_err     <= have_prev && (d != prev + 16'd1);
-                        prev      <= d;
-                        have_prev <= 1'b1;
-                    end
-                end
-            end
-
-            assign seq_err[i]  = s_err;
-            assign code_err[i] = c_err;
-
-            sat_counter u_seq_cnt (
-                .clk (rx_usrclk2), .rst (rx_cnt_reset_s), .inc (s_err),
-                .count (seq_cnt[32*i +: 32]));
-            sat_counter u_code_cnt (
-                .clk (rx_usrclk2), .rst (rx_cnt_reset_s), .inc (c_err),
-                .count (code_cnt[32*i +: 32]));
-            sat_counter u_prbs_cnt (
-                .clk (rx_usrclk2), .rst (rx_cnt_reset_s), .inc (rx_prbs_en & rxprbserr[i]),
-                .count (prbs_cnt[32*i +: 32]));
-        end
-    endgenerate
-
-    // error counters -> pl_clk0 for the VIO
-    // order: [31:0] seq s0, [63:32] seq s1, [95:64] code s0, [127:96] code s1,
-    //        [159:128] prbs s0, [191:160] prbs s1
-    wire [191:0] err_cnt_rx = {prbs_cnt, code_cnt, seq_cnt};
-    wire [191:0] err_cnt;
-
-    generate
-        for (i = 0; i < 6; i = i + 1) begin : g_err_cdc
-            xpm_cdc_gray #(
-                .DEST_SYNC_FF (4),
-                .REG_OUTPUT   (1),
-                .WIDTH        (32)
-            ) u_cdc (
-                .src_clk      (rx_usrclk2),
-                .src_in_bin   (err_cnt_rx[32*i +: 32]),
-                .dest_clk     (pl_clk0),
-                .dest_out_bin (err_cnt[32*i +: 32])
-            );
-        end
-    endgenerate
-
-    // ---------------------------------------------------------------------------------------------
-    // MMCM on the recovered clock: 62.5 x 16 = 1000 MHz VCO; /4 = 250 MHz, /16 = 62.5 MHz
-    // ---------------------------------------------------------------------------------------------
-    wire mmcm_fb, mmcm_clk250, mmcm_clk62, mmcm_locked;
-    wire clk250, clk62;
-
-    MMCME4_BASE #(
-        .CLKIN1_PERIOD    (16.000),
-        .DIVCLK_DIVIDE    (1),
-        .CLKFBOUT_MULT_F  (16.000),
-        .CLKOUT0_DIVIDE_F (4.000),
-        .CLKOUT1_DIVIDE   (16)
-    ) u_mmcm (
-        .CLKIN1   (rx_usrclk2),
-        .CLKFBIN  (mmcm_fb),
-        .CLKFBOUT (mmcm_fb),
-        .CLKOUT0  (mmcm_clk250),
-        .CLKOUT1  (mmcm_clk62),
-        .LOCKED   (mmcm_locked),
-        .PWRDWN   (1'b0),
-        .RST      (~rx_active | vio_mmcm_reset)
-    );
-
-    BUFG u_bufg_clk250 (.I (mmcm_clk250), .O (clk250));
-    BUFG u_bufg_clk62  (.I (mmcm_clk62),  .O (clk62));
-
-    // ---------------------------------------------------------------------------------------------
-    // Frequency counters: counts per 1 s gate of pl_clk0 (125,000,000 cycles) = Hz
-    // ---------------------------------------------------------------------------------------------
-    wire [31:0] f_refclk, f_txusr, f_rxusr, f_clk250, f_clk62;
-
-    freq_counter #(.GATE (125000000)) u_f_refclk (.ref_clk (pl_clk0), .meas_clk (refclk_fabric), .freq (f_refclk));
-    freq_counter #(.GATE (125000000)) u_f_txusr  (.ref_clk (pl_clk0), .meas_clk (tx_usrclk2),    .freq (f_txusr));
-    freq_counter #(.GATE (125000000)) u_f_rxusr  (.ref_clk (pl_clk0), .meas_clk (rx_usrclk2),    .freq (f_rxusr));
-    freq_counter #(.GATE (125000000)) u_f_clk250 (.ref_clk (pl_clk0), .meas_clk (clk250),        .freq (f_clk250));
-    freq_counter #(.GATE (125000000)) u_f_clk62  (.ref_clk (pl_clk0), .meas_clk (clk62),         .freq (f_clk62));
-
-    // ---------------------------------------------------------------------------------------------
-    // Status into pl_clk0
-    // ---------------------------------------------------------------------------------------------
-    wire [1:0] s_qsfp;        // {intl, modprsl}            (both active low)
-    wire [6:0] s_core;        // {mmcm_locked, rx_active, tx_active, cdr_stable, rx_done, tx_done, qpll0lock}
-    wire [1:0] s_powergood;
-    wire [3:0] s_pmadone;     // {rxpmaresetdone[1:0], txpmaresetdone[1:0]}
-    wire [1:0] s_aligned;     // rxbyteisaligned
-    wire [1:0] s_cdrlock;
-    wire [1:0] s_prbslocked;
-    wire [5:0] s_rxbuf;
-    wire [3:0] s_txbuf;
-
-    sync_bits #(.W (2)) u_s_qsfp   (.clk (pl_clk0), .d ({qsfp_intl, qsfp_modprsl}), .q (s_qsfp));
-    sync_bits #(.W (7)) u_s_core   (.clk (pl_clk0),
-        .d ({mmcm_locked, rx_active, tx_active, cdr_stable, rx_done, tx_done, qpll0lock}), .q (s_core));
-    sync_bits #(.W (2)) u_s_pg     (.clk (pl_clk0), .d (gtpowergood),                     .q (s_powergood));
-    sync_bits #(.W (4)) u_s_pma    (.clk (pl_clk0), .d ({rxpmaresetdone, txpmaresetdone}), .q (s_pmadone));
-    sync_bits #(.W (2)) u_s_align  (.clk (pl_clk0), .d (rxbyteisaligned),                 .q (s_aligned));
-    sync_bits #(.W (2)) u_s_cdr    (.clk (pl_clk0), .d (rxcdrlock),                       .q (s_cdrlock));
-    sync_bits #(.W (2)) u_s_prbsl  (.clk (pl_clk0), .d (rxprbslocked),                    .q (s_prbslocked));
-    sync_bits #(.W (6)) u_s_rxbuf  (.clk (pl_clk0), .d (rxbufstatus),                     .q (s_rxbuf));
-    sync_bits #(.W (4)) u_s_txbuf  (.clk (pl_clk0), .d (txbufstatus),                     .q (s_txbuf));
-
-    // ---------------------------------------------------------------------------------------------
-    // VIO (pl_clk0)
-    // ---------------------------------------------------------------------------------------------
-    vio_ctrl u_vio (
-        .clk        (pl_clk0),
-        .probe_in0  (s_qsfp),
-        .probe_in1  (s_core),
-        .probe_in2  (s_powergood),
-        .probe_in3  (s_pmadone),
-        .probe_in4  (s_aligned),
-        .probe_in5  (s_cdrlock),
-        .probe_in6  (s_prbslocked),
-        .probe_in7  (s_rxbuf),
-        .probe_in8  (s_txbuf),
-        .probe_in9  (f_refclk),
-        .probe_in10 (f_txusr),
-        .probe_in11 (f_rxusr),
-        .probe_in12 (f_clk250),
-        .probe_in13 (f_clk62),
-        .probe_in14 (err_cnt[31:0]),      // seq errors, slice 0
-        .probe_in15 (err_cnt[63:32]),     // seq errors, slice 1
-        .probe_in16 (err_cnt[95:64]),     // code errors, slice 0
-        .probe_in17 (err_cnt[127:96]),    // code errors, slice 1
-        .probe_in18 (err_cnt[159:128]),   // PRBS errors, slice 0
-        .probe_in19 (err_cnt[191:160]),   // PRBS errors, slice 1
-        .probe_out0 (vio_reset_all),
-        .probe_out1 (vio_reset_rx_datapath),
-        .probe_out2 (vio_loopback),
-        .probe_out3 (vio_rxpolarity),
-        .probe_out4 (vio_txpolarity),
-        .probe_out5 (vio_prbssel),
-        .probe_out6 (vio_txprbsforceerr),
-        .probe_out7 (vio_rxcdrhold),
-        .probe_out8 (vio_cnt_reset),
-        .probe_out9 (vio_mmcm_reset)
-    );
-
-    // ---------------------------------------------------------------------------------------------
-    // ILA on the RX data (rx_usrclk2)
-    //   probe2/3 per slice: {seq_err, code_err, prbserr, commadet, byterealign, byteisaligned,
-    //                        notintable[1:0], disperr[1:0], is_k[1:0]}
-    // ---------------------------------------------------------------------------------------------
-    ila_rx u_ila_rx (
-        .clk    (rx_usrclk2),
-        .probe0 (rxdata[15:0]),
-        .probe1 (rxdata[31:16]),
-        .probe2 ({seq_err[0], code_err[0], rxprbserr[0], rxcommadet[0], rxbyterealign[0],
-                  rxbyteisaligned[0], rxctrl3[1:0], rxctrl1[1:0], rxctrl0[1:0]}),
-        .probe3 ({seq_err[1], code_err[1], rxprbserr[1], rxcommadet[1], rxbyterealign[1],
-                  rxbyteisaligned[1], rxctrl3[9:8], rxctrl1[17:16], rxctrl0[17:16]})
-    );
-
-
-    // =============================================================================================
-    // gty_raw: 2.5 Gb/s raw, CPLL, X0Y5 (ch1) + X0Y6 (ch2)
-    // =============================================================================================
-
-    // ---------------------------------------------------------------------------------------------
-    // VIO controls for gty_raw (pl_clk0 domain, from vio_raw)
-    // ---------------------------------------------------------------------------------------------
-    wire       r_vio_reset_all;          // full gty_raw reset (CPLLs + both datapaths)
-    wire       r_vio_reset_rx_datapath;  // RX datapath reset (after loopback/polarity/CDR-hold changes)
-    wire [5:0] r_vio_loopback;           // 3 bits per channel, as for gty_trig
-    wire [1:0] r_vio_rxpolarity;
-    wire [1:0] r_vio_txpolarity;
-    wire [3:0] r_vio_prbssel;            // TX and RX, both channels: 0000 off, 0001 PRBS-7, ...
-    wire [1:0] r_vio_txprbsforceerr;
-    wire [1:0] r_vio_rxcdrhold;          // 1 = CDR frozen (sample on the local refclk)
-    wire       r_vio_cnt_reset;          // clears the PRBS error counters and the GT's PRBS counters
-    wire [3:0] r_vio_txpat;              // 2 bits per slice, see the header
-
-    // ---------------------------------------------------------------------------------------------
-    // gty_raw signals
-    // ---------------------------------------------------------------------------------------------
-    wire        raw_tx_usrclk2, raw_tx_active;
-    wire        raw_rx_usrclk2, raw_rx_active;
-    wire        raw_tx_done, raw_rx_done, raw_cdr_stable;
-    wire [1:0]  raw_cplllock, raw_gtpowergood;
-    wire [1:0]  raw_txpmaresetdone, raw_rxpmaresetdone, raw_txprgdivresetdone;
-    wire [1:0]  raw_rxcdrlock, raw_rxprbserr, raw_rxprbslocked;
-    wire [5:0]  raw_rxbufstatus;        // 3 bits per channel
-    wire [3:0]  raw_txbufstatus;        // 2 bits per channel
-    wire [39:0] raw_rxdata;             // 20 bits per channel, bit 0 received first
-    reg  [39:0] raw_txdata = 40'd0;     // 20 bits per channel, bit 0 sent first
-
-    // VIO controls moved into the gty_raw user-clock domains
-    wire [1:0] r_tx_polarity_s, r_tx_forceerr_s;
-    wire [3:0] r_tx_prbssel_s, r_txpat_s;
-    wire [1:0] r_rx_polarity_s;
-    wire [3:0] r_rx_prbssel_s;
-    wire       r_rx_cnt_reset_s;
-
-    xpm_cdc_array_single #(
-        .DEST_SYNC_FF  (4),
-        .SRC_INPUT_REG (1),
-        .WIDTH         (12)
-    ) u_raw_sync_to_tx (
-        .src_clk  (pl_clk0),
-        .src_in   ({r_vio_txpolarity, r_vio_txprbsforceerr, r_vio_prbssel, r_vio_txpat}),
-        .dest_clk (raw_tx_usrclk2),
-        .dest_out ({r_tx_polarity_s, r_tx_forceerr_s, r_tx_prbssel_s, r_txpat_s})
-    );
-
-    xpm_cdc_array_single #(
-        .DEST_SYNC_FF  (4),
-        .SRC_INPUT_REG (1),
-        .WIDTH         (7)
-    ) u_raw_sync_to_rx (
-        .src_clk  (pl_clk0),
-        .src_in   ({r_vio_rxpolarity, r_vio_prbssel, r_vio_cnt_reset}),
-        .dest_clk (raw_rx_usrclk2),
-        .dest_out ({r_rx_polarity_s, r_rx_prbssel_s, r_rx_cnt_reset_s})
-    );
-
-    // ---------------------------------------------------------------------------------------------
-    // GT wizard instance
-    // ---------------------------------------------------------------------------------------------
     gty_raw u_gty_raw (
         // user clocking: hold each BUFG_GT in reset until that direction's PMA reset is done
         .gtwiz_userclk_tx_reset_in          (~&raw_txpmaresetdone),
@@ -558,21 +193,20 @@ module ti_test_top (
 
         // reset controller (it synchronizes these inputs internally)
         .gtwiz_reset_clk_freerun_in         (clk_freerun),
-        .gtwiz_reset_all_in                 (por | r_vio_reset_all | ~pl_resetn0),
+        .gtwiz_reset_all_in                 (por | vio_raw_reset_all | ~pl_resetn0),
         .gtwiz_reset_tx_pll_and_datapath_in (1'b0),
         .gtwiz_reset_tx_datapath_in         (1'b0),
         .gtwiz_reset_rx_pll_and_datapath_in (1'b0),
-        .gtwiz_reset_rx_datapath_in         (r_vio_reset_rx_datapath),
+        .gtwiz_reset_rx_datapath_in         (vio_raw_reset_rx),
         .gtwiz_reset_rx_cdr_stable_out      (raw_cdr_stable),
         .gtwiz_reset_tx_done_out            (raw_tx_done),
         .gtwiz_reset_rx_done_out            (raw_rx_done),
 
-        // data
-        .gtwiz_userdata_tx_in               (raw_txdata),
+        // data: TX of ch1/ch2 carries QSFP lanes 3/2 to the master, which ignores them
+        .gtwiz_userdata_tx_in               (40'd0),
         .gtwiz_userdata_rx_out              (raw_rxdata),
 
-        // CPLL reference and the CPLL calibration block's DRP clock (must be the free-run clock:
-        // the block assumes FREERUN_FREQUENCY = 31.25 MHz)
+        // CPLL reference and the CPLL calibration DRP clock (= free-run clock, as configured)
         .gtrefclk0_in                       ({2{refclk}}),
         .drpclk_in                          ({2{clk_freerun}}),
         .cplllock_out                       (raw_cplllock),
@@ -583,18 +217,15 @@ module ti_test_top (
         .gtytxn_out                         (raw_gtytxn_out),
         .gtytxp_out                         (raw_gtytxp_out),
 
-        // test controls
-        .loopback_in                        (r_vio_loopback),   // asynchronous in the GT
-        .rxcdrhold_in                       (r_vio_rxcdrhold),  // asynchronous in the GT (UG578); not
-                                                                // synced to raw_rx_usrclk2 so it also
-                                                                // takes effect while that clock is
-                                                                // stopped by an RX reset
-        .rxpolarity_in                      (r_rx_polarity_s),
-        .rxprbscntreset_in                  ({2{r_rx_cnt_reset_s}}),
-        .rxprbssel_in                       ({2{r_rx_prbssel_s}}),
-        .txpolarity_in                      (r_tx_polarity_s),
-        .txprbsforceerr_in                  (r_tx_forceerr_s),
-        .txprbssel_in                       ({2{r_tx_prbssel_s}}),
+        // controls (asynchronous in the GT)
+        .loopback_in                        (vio_raw_loopback),
+        .rxcdrhold_in                       (vio_raw_rxcdrhold),
+        .rxpolarity_in                      (2'b00),
+        .rxprbscntreset_in                  (2'b00),
+        .rxprbssel_in                       (8'd0),
+        .txpolarity_in                      (2'b00),
+        .txprbsforceerr_in                  (2'b00),
+        .txprbssel_in                       (8'd0),
 
         // status
         .gtpowergood_out                    (raw_gtpowergood),
@@ -609,301 +240,224 @@ module ti_test_top (
     );
 
     // ---------------------------------------------------------------------------------------------
-    // gty_raw TX patterns (raw_tx_usrclk2). One 20-bit word = two 250 Mb/s symbols of 10 bits.
-    // Manchester: 1 = high then low, 0 = low then high (bit 0 of each symbol is sent first).
+    // TI clocks from the clock lane: MMCM 125 x 8 = 1000 MHz VCO, / 4 = 250 MHz, then two
+    // BUFGCE_DIVs exactly as JLab's system_top.sv (CLK250 /1 to match CLK625's buffer delay;
+    // CLK625 /4 with CLR = tcsout[16], the TI's divided-clock reset)
     // ---------------------------------------------------------------------------------------------
-    localparam [9:0]  SYM_CLK  = 10'b1111100000;            // 5 low then 5 high = one 250 MHz period
-    localparam [9:0]  SYM_M1   = 10'b0000011111;            // Manchester 1
-    localparam [9:0]  SYM_M0   = 10'b1111100000;            // Manchester 0 (same as a clock period)
+    wire        mmcm_clkfb, mmcm_clk250, mmcm_locked;
+    wire        clk250, clk625;
+    wire [16:1] tcsout, genoutp;
 
-    reg [6:0] tx_lfsr     = 7'h7F;                          // PRBS-7, x^7 + x^6 + 1, two bits/word
-    reg [7:0] raw_tx_slot = 8'd0;
-    wire [6:0] tx_lfsr1   = {tx_lfsr[5:0],  tx_lfsr[6]  ^ tx_lfsr[5]};
-    wire [6:0] tx_lfsr2   = {tx_lfsr1[5:0], tx_lfsr1[6] ^ tx_lfsr1[5]};
-    wire [19:0] w_clock   = {SYM_CLK, SYM_CLK};
-    wire [19:0] w_manch   = {(tx_lfsr1[6] ? SYM_M1 : SYM_M0), (tx_lfsr[6] ? SYM_M1 : SYM_M0)};
-    wire [19:0] w_mzero   = {SYM_M0, SYM_M0};
+    MMCME4_BASE #(
+        .CLKIN1_PERIOD    (8.000),
+        .DIVCLK_DIVIDE    (1),
+        .CLKFBOUT_MULT_F  (8.000),
+        .CLKOUT0_DIVIDE_F (4.000)
+    ) u_mmcm (
+        .CLKIN1   (raw_rx_usrclk2),
+        .CLKFBIN  (mmcm_clkfb),
+        .CLKFBOUT (mmcm_clkfb),
+        .CLKFBOUTB(),
+        .CLKOUT0  (mmcm_clk250),
+        .CLKOUT0B (), .CLKOUT1 (), .CLKOUT1B (), .CLKOUT2 (), .CLKOUT2B (),
+        .CLKOUT3  (), .CLKOUT3B (), .CLKOUT4 (), .CLKOUT5 (), .CLKOUT6 (),
+        .LOCKED   (mmcm_locked),
+        .PWRDWN   (1'b0),
+        .RST      (~raw_rx_active | vio_mmcm_reset)
+    );
 
-    always @(posedge raw_tx_usrclk2) begin
-        raw_tx_slot <= raw_tx_slot + 8'd1;
-        tx_lfsr     <= tx_lfsr2;
-    end
-
-    genvar j;
-    generate
-        for (j = 0; j < 2; j = j + 1) begin : g_raw_tx
-            always @(posedge raw_tx_usrclk2) begin
-                case (r_txpat_s[2*j +: 2])
-                    2'b00:   raw_txdata[20*j +: 20] <= w_clock;
-                    2'b01:   raw_txdata[20*j +: 20] <= w_manch;
-                    2'b10:   raw_txdata[20*j +: 20] <= 20'd0;
-                    default: raw_txdata[20*j +: 20] <= (raw_tx_slot < 8'd8) ? w_manch : w_mzero;
-                endcase
-            end
-        end
-    endgenerate
+    BUFGCE_DIV #(.BUFGCE_DIVIDE (1)) u_clk250_buf (
+        .I (mmcm_clk250), .CE (1'b1), .CLR (1'b0),       .O (clk250));
+    BUFGCE_DIV #(.BUFGCE_DIVIDE (4)) u_clk625_buf (
+        .I (mmcm_clk250), .CE (1'b1), .CLR (tcsout[16]), .O (clk625));
 
     // ---------------------------------------------------------------------------------------------
-    // gty_raw RX analysis (raw_rx_usrclk2), per slice:
-    //   rise    : 0->1 transitions in the word (bit k vs bit k-1; bit -1 = last bit of the previous word)
-    //   trans   : any transition in the word (ILA trigger for the SYNC lane)
-    //   ph      : position of the first rising edge, mod 10 (0..9); ph_ok = the word had one
-    //   slip    : sum over 1 s (125,000,000 words) of the change in ph, unwrapped to -5..+4 per word
-    // Pipeline: ph/ph_ok/trans lag raw_rxdata by 2 words.
+    // SYNC lane receiver (replaces JLab's LVDS IBUFDS + ClkEdgeAvoid)
     // ---------------------------------------------------------------------------------------------
-    localparam [26:0] RAW_GATE_M1 = 27'd124999999;   // 1 s of raw_rx_usrclk2 (125 MHz), minus 1
+    wire        sync_bit, sync_ready;
+    wire [19:0] sync_status;
+    wire        ti_sync_align;       // TI reset register bit 11, pl_clk0 domain
 
-    wire [7:0]  raw_phase;               // {ph slice 1, ph slice 0}
-    wire [1:0]  raw_ph_ok, raw_trans;
-    wire [63:0] raw_slip_rx;             // 32 bits per slice, signed
-    wire [1:0]  raw_slip_new;
-    wire [63:0] raw_prbs_cnt;            // 32 bits per slice
-    wire        raw_prbs_en = raw_rx_active && (r_rx_prbssel_s != 4'd0);
+    reg vio_sync_align_d = 1'b0;
+    always @(posedge pl_clk0) vio_sync_align_d <= vio_sync_align;
+    wire sync_align_req = ti_sync_align | (vio_sync_align & ~vio_sync_align_d);
 
-    generate
-        for (j = 0; j < 2; j = j + 1) begin : g_raw_rx
-            reg  [19:0] w      = 20'd0;
-            reg         pb     = 1'b0;   // last bit of the previous word
-            wire [19:0] prev   = {w[18:0], pb};
-            wire [19:0] rise   = w & ~prev;
-            wire        trans  = |(w ^ prev);
-
-            // first rising edge (lowest bit index = earliest in time)
-            reg  [4:0]  first;
-            reg         found;
-            integer     k;
-            always @* begin
-                first = 5'd0;
-                found = 1'b0;
-                for (k = 19; k >= 0; k = k - 1)
-                    if (rise[k]) begin
-                        first = k[4:0];
-                        found = 1'b1;
-                    end
-            end
-
-            reg  [3:0]  ph        = 4'd0;
-            reg         ph_ok     = 1'b0;
-            reg         trans_r   = 1'b0;
-            reg  [3:0]  ph_last   = 4'd0;
-            reg         have_last = 1'b0;
-            reg  [26:0] gate      = 27'd0;
-            reg  signed [31:0] acc  = 32'sd0;
-            reg  signed [31:0] slip = 32'sd0;
-            reg         slip_new  = 1'b0;
-
-            wire signed [5:0] d_raw = $signed({2'b00, ph}) - $signed({2'b00, ph_last});
-            wire signed [5:0] d     = (d_raw > 6'sd4)  ? d_raw - 6'sd10 :
-                                      (d_raw < -6'sd5) ? d_raw + 6'sd10 : d_raw;
-            wire signed [31:0] step = (ph_ok && have_last) ? $signed({{26{d[5]}}, d}) : 32'sd0;
-
-            always @(posedge raw_rx_usrclk2) begin
-                // stage 1: register the word
-                w  <= raw_rxdata[20*j +: 20];
-                pb <= w[19];
-
-                // stage 2: edge position
-                ph_ok   <= found;
-                trans_r <= trans;
-                if (found)
-                    ph <= (first >= 5'd10) ? first[3:0] - 4'd10 : first[3:0];
-
-                // stage 3: unwrap and sum over the gate
-                slip_new <= 1'b0;
-                if (!raw_rx_active) begin
-                    have_last <= 1'b0;
-                    acc       <= 32'sd0;
-                    gate      <= 27'd0;
-                end else begin
-                    if (ph_ok) begin
-                        ph_last   <= ph;
-                        have_last <= 1'b1;
-                    end
-                    if (gate == RAW_GATE_M1) begin
-                        gate     <= 27'd0;
-                        slip     <= acc + step;
-                        acc      <= 32'sd0;
-                        slip_new <= 1'b1;
-                    end else begin
-                        gate     <= gate + 27'd1;
-                        acc      <= acc + step;
-                    end
-                end
-            end
-
-            assign raw_phase[4*j +: 4]     = ph;
-            assign raw_ph_ok[j]            = ph_ok;
-            assign raw_trans[j]            = trans_r;
-            assign raw_slip_rx[32*j +: 32] = slip;
-            assign raw_slip_new[j]         = slip_new;
-
-            sat_counter u_raw_prbs_cnt (
-                .clk (raw_rx_usrclk2), .rst (r_rx_cnt_reset_s), .inc (raw_prbs_en & raw_rxprbserr[j]),
-                .count (raw_prbs_cnt[32*j +: 32]));
-        end
-    endgenerate
-
-    // PRBS error counters -> pl_clk0 (Gray code: they only count up by 1)
-    wire [63:0] r_prbs_err;
-    generate
-        for (j = 0; j < 2; j = j + 1) begin : g_raw_err_cdc
-            xpm_cdc_gray #(
-                .DEST_SYNC_FF (4),
-                .REG_OUTPUT   (1),
-                .WIDTH        (32)
-            ) u_cdc (
-                .src_clk      (raw_rx_usrclk2),
-                .src_in_bin   (raw_prbs_cnt[32*j +: 32]),
-                .dest_clk     (pl_clk0),
-                .dest_out_bin (r_prbs_err[32*j +: 32])
-            );
-        end
-    endgenerate
-
-    // Slip per second -> pl_clk0 (handshake: the value jumps, so Gray code won't do)
-    wire [63:0] r_slip;
-    generate
-        for (j = 0; j < 2; j = j + 1) begin : g_raw_slip_cdc
-            reg  [31:0] hs_data = 32'd0;
-            reg         hs_send = 1'b0;
-            wire        hs_rcv;
-            wire        hs_req;
-            wire [31:0] hs_out;
-            reg  [31:0] slip_pl = 32'd0;
-
-            always @(posedge raw_rx_usrclk2) begin
-                if (raw_slip_new[j] && !hs_send && !hs_rcv) begin
-                    hs_data <= raw_slip_rx[32*j +: 32];
-                    hs_send <= 1'b1;
-                end else if (hs_rcv) begin
-                    hs_send <= 1'b0;
-                end
-            end
-
-            xpm_cdc_handshake #(
-                .DEST_EXT_HSK (0),
-                .DEST_SYNC_FF (4),
-                .SRC_SYNC_FF  (4),
-                .WIDTH        (32)
-            ) u_hs (
-                .src_clk  (raw_rx_usrclk2),
-                .src_in   (hs_data),
-                .src_send (hs_send),
-                .src_rcv  (hs_rcv),
-                .dest_clk (pl_clk0),
-                .dest_req (hs_req),
-                .dest_ack (1'b0),
-                .dest_out (hs_out)
-            );
-
-            always @(posedge pl_clk0)
-                if (hs_req)
-                    slip_pl <= hs_out;
-
-            assign r_slip[32*j +: 32] = slip_pl;
-        end
-    endgenerate
+    sync_sampler u_sync (
+        .rx_clk    (raw_rx_usrclk2),
+        .rx_rst    (~raw_rx_done),
+        .rx_data   (raw_rxdata[39:20]),
+        .reg_clk   (pl_clk0),
+        .align_req (sync_align_req),
+        .clk250    (clk250),
+        .rst250    (~mmcm_locked),
+        .sync_bit  (sync_bit),
+        .ready     (sync_ready),
+        .status    (sync_status)
+    );
 
     // ---------------------------------------------------------------------------------------------
-    // gty_raw frequency counters
+    // TI node (JLab TInode via tinode_wrapper; sources in the private rfsoc_tinode repo)
     // ---------------------------------------------------------------------------------------------
-    wire [31:0] f_raw_txusr, f_raw_rxusr;
+    wire        ti_clkrcvd;
+    wire [63:0] c2h_tdata;
+    wire [7:0]  c2h_tkeep;
+    wire        c2h_tvalid, c2h_tlast;
+    wire        c2h_tready = ~vio_c2h_hold;
+    wire [8:1]  ti_swm;              // driven inside TInode (SWM(8:7)); unused here
 
-    freq_counter #(.GATE (125000000)) u_f_raw_txusr (.ref_clk (pl_clk0), .meas_clk (raw_tx_usrclk2), .freq (f_raw_txusr));
-    freq_counter #(.GATE (125000000)) u_f_raw_rxusr (.ref_clk (pl_clk0), .meas_clk (raw_rx_usrclk2), .freq (f_raw_rxusr));
+    tinode_wrapper u_ti (
+        // trigger MGT (gty_ti inside TrgMGT1L)
+        .TICLK            (refclk),
+        .TI1RX_P          (gtyrxp_in[1]),   // ch3 RX: trigger lane
+        .TI1RX_N          (gtyrxn_in[1]),
+        .TI1TX_P          (gtytxp_out[0]),  // ch0 TX: status to the master
+        .TI1TX_N          (gtytxn_out[0]),
+        .TI1FMRX_P        (gtyrxp_in[0]),   // ch0 RX: lane 4, unused
+        .TI1FMRX_N        (gtyrxn_in[0]),
+        .TI1FMTX_P        (gtytxp_out[1]),  // ch3 TX: lane 4, idle
+        .TI1FMTX_N        (gtytxn_out[1]),
+        .CLKRCVD          (ti_clkrcvd),
+        // SYNC lane from sync_sampler
+        .TI1SYNC_BIT      (sync_bit),
+        .TI1SYNC_RDY      (sync_ready),
+        .TI1SYNC_STAT     (sync_status),
+        .TI1SYNC_ALIGN    (ti_sync_align),
+        // TI logic clocks
+        .CLK250           (clk250),
+        .CLK625           (clk625),
+        .CLKPrg           (clk_freerun),
+        // decoded trigger / resets, and front-panel-equivalent inputs
+        .GENOUTP          (genoutp),        // [2] = readout trigger
+        .TCSOUT           (tcsout),         // [3] = SyncReset, [16] = CLK625 reset
+        .GENINP           (16'd0),          // [1] = BUSY: none yet
+        .SWM              (ti_swm),
+        .LMK_locked       (mmcm_locked),    // our MMCM plays the LMK's role
+        // interrupts: unused (software polls)
+        .axi_aresetn      (axi_aresetn),
+        .usr_irq_req      (),
+        .usr_irq_ack      (),
+        .msi_enable       (),
+        // register interface
+        .CLKReg           (pl_clk0),
+        .m_axil_awaddr    (ti_awaddr),
+        .m_axil_awprot    (ti_awprot),
+        .m_axil_awvalid   (ti_awvalid),
+        .m_axil_awready   (ti_awready),
+        .m_axil_wdata     (ti_wdata),
+        .m_axil_wstrb     (ti_wstrb),
+        .m_axil_wvalid    (ti_wvalid),
+        .m_axil_wready    (ti_wready),
+        .m_axil_araddr    (ti_araddr),
+        .m_axil_arprot    (ti_arprot),
+        .m_axil_arvalid   (ti_arvalid),
+        .m_axil_arready   (ti_arready),
+        .m_axil_rdata     (ti_rdata),
+        .m_axil_rresp     (ti_rresp),
+        .m_axil_rvalid    (ti_rvalid),
+        .m_axil_rready    (ti_rready),
+        .m_axil_bresp     (ti_bresp),
+        .m_axil_bvalid    (ti_bvalid),
+        .m_axil_bready    (ti_bready),
+        // block data stream (CLKReg domain): to the ILA only, for now
+        .s_axis_c2h_tdata (c2h_tdata),
+        .s_axis_c2h_tlast (c2h_tlast),
+        .s_axis_c2h_tvalid(c2h_tvalid),
+        .s_axis_c2h_tready(c2h_tready),
+        .s_axis_c2h_tkeep (c2h_tkeep),
+        .m_axis_h2c_tdata (64'd0),
+        .m_axis_h2c_tlast (1'b0),
+        .m_axis_h2c_tvalid(1'b0),
+        .m_axis_h2c_tready(),
+        .m_axis_h2c_tkeep (8'd0)
+    );
 
     // ---------------------------------------------------------------------------------------------
-    // gty_raw status into pl_clk0
+    // Frequency counters: counts per 1 s gate of pl_clk0 (125,000,000 cycles) = Hz
     // ---------------------------------------------------------------------------------------------
-    wire [6:0] r_core;        // {rx_active, tx_active, cdr_stable, rx_done, tx_done, cplllock[1:0]}
-    wire [1:0] r_powergood;
-    wire [5:0] r_pmadone;     // {txprgdivresetdone[1:0], rxpmaresetdone[1:0], txpmaresetdone[1:0]}
-    wire [1:0] r_cdrlock;
-    wire [1:0] r_prbslocked;
-    wire [5:0] r_rxbuf;
-    wire [3:0] r_txbuf;
-    wire [7:0] r_phase;       // {ph slice 1, ph slice 0}: live, for a quick look only
+    wire [31:0] f_refclk, f_rawrx, f_clk250, f_clkrcvd;
 
-    sync_bits #(.W (7)) u_r_core  (.clk (pl_clk0),
-        .d ({raw_rx_active, raw_tx_active, raw_cdr_stable, raw_rx_done, raw_tx_done, raw_cplllock}), .q (r_core));
-    sync_bits #(.W (2)) u_r_pg    (.clk (pl_clk0), .d (raw_gtpowergood), .q (r_powergood));
-    sync_bits #(.W (6)) u_r_pma   (.clk (pl_clk0),
-        .d ({raw_txprgdivresetdone, raw_rxpmaresetdone, raw_txpmaresetdone}), .q (r_pmadone));
-    sync_bits #(.W (2)) u_r_cdr   (.clk (pl_clk0), .d (raw_rxcdrlock),    .q (r_cdrlock));
-    sync_bits #(.W (2)) u_r_prbsl (.clk (pl_clk0), .d (raw_rxprbslocked), .q (r_prbslocked));
-    sync_bits #(.W (6)) u_r_rxbuf (.clk (pl_clk0), .d (raw_rxbufstatus),  .q (r_rxbuf));
-    sync_bits #(.W (4)) u_r_txbuf (.clk (pl_clk0), .d (raw_txbufstatus),  .q (r_txbuf));
-    sync_bits #(.W (8)) u_r_phase (.clk (pl_clk0), .d (raw_phase),        .q (r_phase));
+    freq_counter #(.GATE (125000000)) u_f_refclk  (.ref_clk (pl_clk0), .meas_clk (refclk_fabric),  .freq (f_refclk));
+    freq_counter #(.GATE (125000000)) u_f_rawrx   (.ref_clk (pl_clk0), .meas_clk (raw_rx_usrclk2), .freq (f_rawrx));
+    freq_counter #(.GATE (125000000)) u_f_clk250  (.ref_clk (pl_clk0), .meas_clk (clk250),         .freq (f_clk250));
+    freq_counter #(.GATE (125000000)) u_f_clkrcvd (.ref_clk (pl_clk0), .meas_clk (ti_clkrcvd),     .freq (f_clkrcvd));
 
     // ---------------------------------------------------------------------------------------------
-    // VIO for gty_raw (pl_clk0)
+    // Status into pl_clk0 (quasi-static; for the VIO only)
     // ---------------------------------------------------------------------------------------------
-    vio_raw u_vio_raw (
+    wire [1:0]  s_qsfp;       // {intl, modprsl} (both active low)
+    wire [6:0]  s_clk;        // {mmcm_locked, raw_rx_active, raw_tx_active, raw_cdr_stable,
+                              //  raw_rx_done, raw_tx_done, raw_cplllock both}
+    wire [5:0]  s_raw_pg;     // {raw_gtpowergood[1:0], raw_rxpmaresetdone[1:0], raw_txpmaresetdone[1:0]}
+    wire [5:0]  s_raw_rxbuf;  // raw_rxbufstatus: [2:0] slice 0 (clock), [5:3] slice 1 (SYNC)
+    wire [19:0] s_sync;       // sync_sampler status (see sync_sampler.v)
+    wire        s_sync_rdy;
+    wire [15:0] s_genoutp, s_tcsout;
+
+    sync_bits #(.W (2))  u_s_qsfp  (.clk (pl_clk0), .d ({qsfp_intl, qsfp_modprsl}), .q (s_qsfp));
+    sync_bits #(.W (7))  u_s_clk   (.clk (pl_clk0),
+        .d ({mmcm_locked, raw_rx_active, raw_tx_active, raw_cdr_stable, raw_rx_done, raw_tx_done,
+             &raw_cplllock}), .q (s_clk));
+    sync_bits #(.W (6))  u_s_pg    (.clk (pl_clk0),
+        .d ({raw_gtpowergood, raw_rxpmaresetdone, raw_txpmaresetdone}), .q (s_raw_pg));
+    sync_bits #(.W (6))  u_s_rxbuf (.clk (pl_clk0), .d (raw_rxbufstatus), .q (s_raw_rxbuf));
+    sync_bits #(.W (21)) u_s_sync  (.clk (pl_clk0), .d ({sync_ready, sync_status}),
+                                    .q ({s_sync_rdy, s_sync}));
+    sync_bits #(.W (32)) u_s_ti    (.clk (pl_clk0), .d ({genoutp, tcsout}), .q ({s_genoutp, s_tcsout}));
+
+    // ---------------------------------------------------------------------------------------------
+    // Debug cores (create with the IP Tcl in the notes, then make export)
+    // ---------------------------------------------------------------------------------------------
+    vio_ti u_vio (
         .clk        (pl_clk0),
-        .probe_in0  (r_core),
-        .probe_in1  (r_powergood),
-        .probe_in2  (r_pmadone),
-        .probe_in3  (r_cdrlock),
-        .probe_in4  (r_prbslocked),
-        .probe_in5  (r_rxbuf),
-        .probe_in6  (r_txbuf),
-        .probe_in7  (r_phase),
-        .probe_in8  (f_raw_txusr),
-        .probe_in9  (f_raw_rxusr),
-        .probe_in10 (r_prbs_err[31:0]),   // PRBS errors, slice 0
-        .probe_in11 (r_prbs_err[63:32]),  // PRBS errors, slice 1
-        .probe_in12 (r_slip[31:0]),       // edge slip per second, slice 0 (signed)
-        .probe_in13 (r_slip[63:32]),      // edge slip per second, slice 1 (signed)
-        .probe_out0 (r_vio_reset_all),
-        .probe_out1 (r_vio_reset_rx_datapath),
-        .probe_out2 (r_vio_loopback),
-        .probe_out3 (r_vio_rxpolarity),
-        .probe_out4 (r_vio_txpolarity),
-        .probe_out5 (r_vio_prbssel),
-        .probe_out6 (r_vio_txprbsforceerr),
-        .probe_out7 (r_vio_rxcdrhold),
-        .probe_out8 (r_vio_cnt_reset),
-        .probe_out9 (r_vio_txpat)
+        .probe_in0  (s_qsfp),
+        .probe_in1  (s_clk),
+        .probe_in2  (s_raw_pg),
+        .probe_in3  (s_raw_rxbuf),
+        .probe_in4  (s_sync),
+        .probe_in5  (s_sync_rdy),
+        .probe_in6  (f_refclk),
+        .probe_in7  (f_rawrx),
+        .probe_in8  (f_clk250),
+        .probe_in9  (f_clkrcvd),
+        .probe_in10 (s_genoutp),
+        .probe_in11 (s_tcsout),
+        .probe_out0 (vio_raw_reset_all),
+        .probe_out1 (vio_raw_reset_rx),
+        .probe_out2 (vio_raw_rxcdrhold),
+        .probe_out3 (vio_mmcm_reset),
+        .probe_out4 (vio_c2h_hold),
+        .probe_out5 (vio_sync_align),
+        .probe_out6 (vio_raw_loopback)
     );
 
-    // ---------------------------------------------------------------------------------------------
-    // ILA on the raw RX words (raw_rx_usrclk2)
-    //   probe0/1: raw 20-bit words, slice 0 / slice 1 (bit 0 = earliest)
-    //   probe2/3 per slice: {prbserr, trans, ph_ok, ph[3:0]}  (these lag probe0/1 by 2 words)
-    // ---------------------------------------------------------------------------------------------
-    ila_raw u_ila_raw (
+    // SYNC and clock lanes as received (same view as the stage 2 captures)
+    ila_sync u_ila_sync (
         .clk    (raw_rx_usrclk2),
-        .probe0 (raw_rxdata[19:0]),
-        .probe1 (raw_rxdata[39:20]),
-        .probe2 ({raw_rxprbserr[0], raw_trans[0], raw_ph_ok[0], raw_phase[3:0]}),
-        .probe3 ({raw_rxprbserr[1], raw_trans[1], raw_ph_ok[1], raw_phase[7:4]})
+        .probe0 (raw_rxdata[19:0]),       // slice 0: clock lane
+        .probe1 (raw_rxdata[39:20]),      // slice 1: SYNC lane
+        .probe2 (raw_rxbufstatus[5:3])    // slice 1 elastic buffer status
+    );
+
+    // TI outputs on the TI clock
+    ila_ti u_ila_ti (
+        .clk    (clk250),
+        .probe0 (genoutp),                // [2] readout trigger
+        .probe1 (tcsout),                 // [3] SyncReset
+        .probe2 ({sync_ready, sync_bit})
+    );
+
+    // TI block data stream
+    ila_c2h u_ila_c2h (
+        .clk    (pl_clk0),
+        .probe0 (c2h_tdata),
+        .probe1 ({c2h_tvalid, c2h_tready, c2h_tlast})
     );
 
 endmodule
 
 
 // -------------------------------------------------------------------------------------------------
-// 32-bit saturating event counter
-// -------------------------------------------------------------------------------------------------
-module sat_counter (
-    input  wire        clk,
-    input  wire        rst,
-    input  wire        inc,
-    output reg  [31:0] count = 32'd0
-);
-    always @(posedge clk) begin
-        if (rst)
-            count <= 32'd0;
-        else if (inc && count != 32'hFFFF_FFFF)
-            count <= count + 32'd1;
-    end
-endmodule
-
-
-// -------------------------------------------------------------------------------------------------
-// Frequency counter: meas_clk edges per GATE cycles of ref_clk.
-// A free-running counter in meas_clk crosses to ref_clk in Gray code; the result is the difference
-// between two snapshots one gate apart. It reads 0 when meas_clk is stopped.
+// Frequency counter: meas_clk cycles per GATE cycles of ref_clk (Gray-code crossing)
 // -------------------------------------------------------------------------------------------------
 module freq_counter #(
     parameter integer GATE = 125000000

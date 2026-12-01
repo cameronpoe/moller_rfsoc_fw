@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-# ti_test.xdc: RFSoC4x2 QSFP / GTY bank 128 receive test
+# ti_test.xdc: RFSoC4x2 as a TI slave (JLab TI node) on QSFP / GTY bank 128
 # -------------------------------------------------------------------------------------------------
 
 # -------------------------------------------------------------------------------------------------
@@ -9,8 +9,9 @@
 set_property PACKAGE_PIN AA33 [get_ports gty_refclk_p]
 create_clock -period 6.400 -name gty_refclk [get_ports gty_refclk_p]
 
-# GTY serial pins (RX/TX of X0Y4..X0Y7) need no constraints here: gty_trig's own XDC
-# places the GT channels (LOC), and GT pins are fixed to their channel.
+# GTY serial pins (RX/TX of X0Y4..X0Y7) need no constraints here: the wizards' own XDCs
+# (gty_ti inside the TI core: X0Y4 + X0Y7; gty_raw: X0Y5 + X0Y6) place the GT channels (LOC),
+# and GT pins are fixed to their channel.
 
 # -------------------------------------------------------------------------------------------------
 # QSFP sideband (bank 66, 1.8 V, through the NVT2008 level shifter); pins from Real Digital 4x2_QSFP.xdc
@@ -31,9 +32,22 @@ set_false_path -from [get_ports {qsfp_modprsl qsfp_intl}]
 # Clocks
 # -------------------------------------------------------------------------------------------------
 # pl_clk0 (125 MHz) is constrained by the PS IP. The 31.25 MHz BUFGCE_DIV clock is derived from it
-# automatically. The GT TXOUTCLK/RXOUTCLK clocks are derived automatically from gty_refclk.
-# There's deliberately no blanket set_clock_groups: cross clock domains only through xpm_cdc_* macros
-# (they bring their own constraints), so the timing report flags any crossing you forgot.
+# automatically. The GT TXOUTCLK/RXOUTCLK clocks are derived automatically from gty_refclk; the MMCM
+# and BUFGCE_DIV clocks (clk250, clk625) are derived from gty_raw's RX user clock.
+#
+# Our own logic crosses domains only through xpm_cdc_* / xpm_fifo_async. JLab's TI core does not:
+# like JLab (mercury_xu1_timing.xdc: register clock, TICLK250/625 and the MGT clocks in asynchronous
+# groups), the TI core's clock domains are declared asynchronous here. Groups:
+#   PS:      pl_clk0 (+ clk_freerun)                       TI register clock (CLKReg), ClkPrg
+#   TI:      gty_raw RX user clock, clk250, clk625         TI logic (from the clock lane)
+#   TI RX:   gty_ti RX user clock (trigger lane, CLKRCVD)  TrgMGT1L RX side of fifoSyncDistr
+#   TI TX:   gty_ti TX user clock                          TrgMGT1L TX side of fifoSyncDistr
+# After synthesis, check with report_clocks / report_clock_interaction that every group is non-empty.
+set clk_ps    [get_clocks -include_generated_clocks clk_pl_0]
+set clk_ti    [get_clocks -of_objects [get_nets {raw_rx_usrclk2 clk250 clk625}]]
+set clk_ti_rx [get_clocks -of_objects [get_nets ti_clkrcvd]]
+set clk_ti_tx [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */TI1_TRx0y14/gtwiz_userclk_tx_usrclk2_out[0]}]]
+set_clock_groups -asynchronous -group $clk_ps -group $clk_ti -group $clk_ti_rx -group $clk_ti_tx
 
 # -------------------------------------------------------------------------------------------------
 # Bitstream (from mts.xdc)
