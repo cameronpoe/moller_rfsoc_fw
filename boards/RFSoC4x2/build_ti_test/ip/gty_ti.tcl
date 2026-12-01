@@ -98,7 +98,7 @@ set_property -dict {
   CONFIG.PRESET {GTY-Aurora_8B10B}
   CONFIG.TXPROGDIV_FREQ_SOURCE {QPLL0}
   CONFIG.TXPROGDIV_FREQ_VAL {62.5}
-  CONFIG.FREERUN_FREQUENCY {62.5}
+  CONFIG.FREERUN_FREQUENCY {31.25}
 } [get_ips gty_ti]
 
 set_property -dict { 
