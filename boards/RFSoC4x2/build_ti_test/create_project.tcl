@@ -11,6 +11,12 @@ set_property board_part realdigital.org:rfsoc4x2:part0:1.0 [current_project]
 #set_property ip_repo_paths [file normalize ../../ip] [current_fileset]
 #update_ip_catalog
 add_files [glob rtl/*.v]
+
+# JLab TI core: lives in the private rfsoc_tinode repo, never in this one
+set TI_SRC [expr {[info exists ::env(TI_SRC)] ? $::env(TI_SRC) : [file normalize ~/cameron/rfsoc_tinode]}]
+add_files [glob $TI_SRC/hdl/new/*.vhd $TI_SRC/hdl/new/common/vhdl/*.vhd $TI_SRC/hdl/new/tinode_wrapper.v]
+foreach f [glob -nocomplain $TI_SRC/ip/*.tcl] { source $f }
+
 add_files -fileset constrs_1 ti_test.xdc
 #add_files -fileset sim_1 [glob ../../tb/*.v]
 #set_property top adc_mux_v2_tb [get_filesets sim_1]

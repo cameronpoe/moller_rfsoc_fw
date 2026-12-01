@@ -4,4 +4,10 @@
 open_project ti_test/ti_test.xpr
 open_bd_design [get_files ti_test.bd]
 write_bd_tcl -force bd/ti_test.tcl
-foreach ip [get_ips -exclude_bd_ips] { write_ip_tcl -force $ip ip/[get_property NAME $ip].tcl }
+set TI_SRC [expr {[info exists ::env(TI_SRC)] ? $::env(TI_SRC) : [file normalize ~/cameron/rfsoc_tinode]}]
+set ti_ips [lmap f [glob -nocomplain $TI_SRC/ip/*.tcl] {file rootname [file tail $f]}]
+foreach ip [get_ips -exclude_bd_ips] {
+    set n [get_property NAME $ip]
+    set dir [expr {$n in $ti_ips ? "$TI_SRC/ip" : "ip"}]
+    write_ip_tcl -force $ip $dir/$n.tcl
+}
