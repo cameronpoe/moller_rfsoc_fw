@@ -35,19 +35,7 @@ set_false_path -from [get_ports {qsfp_modprsl qsfp_intl}]
 # automatically. The GT TXOUTCLK/RXOUTCLK clocks are derived automatically from gty_refclk; the MMCM
 # and BUFGCE_DIV clocks (clk250, clk625) are derived from gty_raw's RX user clock.
 #
-# Our own logic crosses domains only through xpm_cdc_* / xpm_fifo_async. JLab's TI core does not:
-# like JLab (mercury_xu1_timing.xdc: register clock, TICLK250/625 and the MGT clocks in asynchronous
-# groups), the TI core's clock domains are declared asynchronous here. Groups:
-#   PS:      pl_clk0 (+ clk_freerun)                       TI register clock (CLKReg), ClkPrg
-#   TI:      gty_raw RX user clock, clk250, clk625         TI logic (from the clock lane)
-#   TI RX:   gty_ti RX user clock (trigger lane, CLKRCVD)  TrgMGT1L RX side of fifoSyncDistr
-#   TI TX:   gty_ti TX user clock                          TrgMGT1L TX side of fifoSyncDistr
-# After synthesis, check with report_clocks / report_clock_interaction that every group is non-empty.
-set clk_ps    [get_clocks -include_generated_clocks clk_pl_0]
-set clk_ti    [get_clocks -of_objects [get_nets {raw_rx_usrclk2 clk250 clk625}]]
-set clk_ti_rx [get_clocks -of_objects [get_nets ti_clkrcvd]]
-set clk_ti_tx [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */TI1_TRx0y14/gtwiz_userclk_tx_usrclk2_out[0]}]]
-set_clock_groups -asynchronous -group $clk_ps -group $clk_ti -group $clk_ti_rx -group $clk_ti_tx
+# Clock groups for the TI core: ti_test_timing.xdc (implementation only).
 
 # -------------------------------------------------------------------------------------------------
 # Bitstream (from mts.xdc)

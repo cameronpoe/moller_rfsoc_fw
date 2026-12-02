@@ -18,6 +18,8 @@ add_files [glob $TI_SRC/hdl/new/*.vhd $TI_SRC/hdl/new/common/vhdl/*.vhd $TI_SRC/
 foreach f [glob -nocomplain $TI_SRC/ip/*.tcl] { source $f }
 
 add_files -fileset constrs_1 ti_test.xdc
+add_files -fileset constrs_1 ti_test_timing.xdc
+set_property USED_IN_SYNTHESIS false [get_files ti_test_timing.xdc]   ;# clock groups: implementation only
 #add_files -fileset sim_1 [glob ../../tb/*.v]
 #set_property top adc_mux_v2_tb [get_filesets sim_1]
 
