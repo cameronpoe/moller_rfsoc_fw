@@ -34,6 +34,8 @@ connect_bd_net [get_bd_pins rst_pl_clk0/peripheral_aresetn] [get_bd_ports axi_ar
 
 assign_bd_address -target_address_space /zynq_ultra_ps_e_0/Data -offset 0x80010000 -range 64K \
     [get_bd_addr_segs M_AXI_TI/Reg]
+# DDR row address count: 16 is right for 8 Gb x16 DDR4 (build_mts has 16; gty_test carried 17)
+set_property CONFIG.PSU__DDRC__ROW_ADDR_COUNT {16} $ps
 validate_bd_design
 save_bd_design
 # Check: the wrapper (make_wrapper, done by create_project) then has ports M_AXI_TI_awaddr ...
@@ -41,8 +43,9 @@ save_bd_design
 # 0x0000_8001_0000, 64K.
 
 # ---- 2. Debug IP: remove the gty_test-era cores, create the TI ones
+#     (get_files -of [get_ips X] returns nothing for create_ip IP in 2022.1; use IP_FILE = the .xci)
 foreach ip {gty_trig vio_ctrl vio_raw ila_rx ila_raw} {
-    if {[llength [get_ips -quiet $ip]]} { remove_files [get_files -of [get_ips $ip]] }
+    if {[llength [get_ips -quiet $ip]]} { remove_files [get_property IP_FILE [get_ips $ip]] }
 }
 
 create_ip -name vio -vendor xilinx.com -library ip -version 3.0 -module_name vio_ti
