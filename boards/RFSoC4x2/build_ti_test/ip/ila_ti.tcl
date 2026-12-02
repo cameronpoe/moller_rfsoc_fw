@@ -15,7 +15,7 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 ##################################################################
 
 # To test this script, run the following commands from Vivado Tcl console:
-# source ila_rx.tcl
+# source ila_ti.tcl
 # If there is no project opened, this script will create a
 # project, but make sure you do not have an existing project
 # <./ti_test/ti_test.xpr> in the current working folder.
@@ -58,23 +58,22 @@ if { $bCheckIPsPassed != 1 } {
 }
 
 ##################################################################
-# CREATE IP ila_rx
+# CREATE IP ila_ti
 ##################################################################
 
-set ila_rx [create_ip -name ila -vendor xilinx.com -library ip -version 6.2 -module_name ila_rx]
+set ila_ti [create_ip -name ila -vendor xilinx.com -library ip -version 6.2 -module_name ila_ti]
 
 set_property -dict { 
-  CONFIG.C_PROBE3_WIDTH {12}
-  CONFIG.C_PROBE2_WIDTH {12}
+  CONFIG.C_PROBE2_WIDTH {2}
   CONFIG.C_PROBE1_WIDTH {16}
   CONFIG.C_PROBE0_WIDTH {16}
-  CONFIG.C_DATA_DEPTH {4096}
-  CONFIG.C_NUM_OF_PROBES {4}
-} [get_ips ila_rx]
+  CONFIG.C_DATA_DEPTH {8192}
+  CONFIG.C_NUM_OF_PROBES {3}
+} [get_ips ila_ti]
 
 set_property -dict { 
   GENERATE_SYNTH_CHECKPOINT {1}
-} $ila_rx
+} $ila_ti
 
 ##################################################################
 

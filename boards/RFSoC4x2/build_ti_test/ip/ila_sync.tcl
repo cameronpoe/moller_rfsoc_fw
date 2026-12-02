@@ -15,7 +15,7 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 ##################################################################
 
 # To test this script, run the following commands from Vivado Tcl console:
-# source gty_trig.tcl
+# source ila_sync.tcl
 # If there is no project opened, this script will create a
 # project, but make sure you do not have an existing project
 # <./ti_test/ti_test.xpr> in the current working folder.
@@ -35,7 +35,7 @@ if { $list_projs eq "" } {
 set bCheckIPs 1
 set bCheckIPsPassed 1
 if { $bCheckIPs == 1 } {
-  set list_check_ips { xilinx.com:ip:gtwizard_ultrascale:1.7 }
+  set list_check_ips { xilinx.com:ip:ila:6.2 }
   set list_ips_missing ""
   common::send_msg_id "IPS_TCL-1001" "INFO" "Checking if the following IPs exist in the project's IP catalog: $list_check_ips ."
 
@@ -58,50 +58,22 @@ if { $bCheckIPsPassed != 1 } {
 }
 
 ##################################################################
-# CREATE IP gty_trig
+# CREATE IP ila_sync
 ##################################################################
 
-set gty_trig [create_ip -name gtwizard_ultrascale -vendor xilinx.com -library ip -version 1.7 -module_name gty_trig]
+set ila_sync [create_ip -name ila -vendor xilinx.com -library ip -version 6.2 -module_name ila_sync]
 
 set_property -dict { 
-  CONFIG.CHANNEL_ENABLE {X0Y7 X0Y4}
-  CONFIG.RX_MASTER_CHANNEL {X0Y7}
-  CONFIG.RX_PPM_OFFSET {100}
-  CONFIG.INS_LOSS_NYQ {3}
-  CONFIG.TX_LINE_RATE {1.25}
-  CONFIG.TX_PLL_TYPE {QPLL0}
-  CONFIG.TX_REFCLK_FREQUENCY {156.25}
-  CONFIG.TX_OUTCLK_SOURCE {TXPROGDIVCLK}
-  CONFIG.RX_LINE_RATE {1.25}
-  CONFIG.RX_PLL_TYPE {QPLL0}
-  CONFIG.RX_REFCLK_FREQUENCY {156.25}
-  CONFIG.RX_EQ_MODE {LPM}
-  CONFIG.RX_JTOL_FC {0.74985}
-  CONFIG.RX_CB_NUM_SEQ {0}
-  CONFIG.RX_CB_MAX_SKEW {1}
-  CONFIG.RX_CB_VAL_0_0 {00000000}
-  CONFIG.RX_CB_K_0_0 {false}
-  CONFIG.RX_CC_NUM_SEQ {0}
-  CONFIG.RX_CC_LEN_SEQ {1}
-  CONFIG.RX_CC_VAL {00000000000000000000000000000000000000000000000000000000000000000000000000000000}
-  CONFIG.RX_CC_VAL_0_0 {00000000}
-  CONFIG.RX_CC_K_0_0 {false}
-  CONFIG.RX_CC_VAL_0_1 {00000000}
-  CONFIG.RX_CC_K_0_1 {false}
-  CONFIG.ENABLE_OPTIONAL_PORTS {loopback_in rxcdrhold_in rxpolarity_in rxprbscntreset_in rxprbssel_in txpolarity_in txprbsforceerr_in txprbssel_in qpll0lock_out rxbufstatus_out rxcdrlock_out rxprbserr_out rxprbslocked_out txbufstatus_out}
-  CONFIG.RX_REFCLK_SOURCE {}
-  CONFIG.TX_REFCLK_SOURCE {}
-  CONFIG.LOCATE_TX_USER_CLOCKING {CORE}
-  CONFIG.LOCATE_RX_USER_CLOCKING {CORE}
-  CONFIG.PRESET {GTY-Aurora_8B10B}
-  CONFIG.TXPROGDIV_FREQ_SOURCE {QPLL0}
-  CONFIG.TXPROGDIV_FREQ_VAL {62.5}
-  CONFIG.FREERUN_FREQUENCY {31.25}
-} [get_ips gty_trig]
+  CONFIG.C_PROBE2_WIDTH {3}
+  CONFIG.C_PROBE1_WIDTH {20}
+  CONFIG.C_PROBE0_WIDTH {20}
+  CONFIG.C_DATA_DEPTH {8192}
+  CONFIG.C_NUM_OF_PROBES {3}
+} [get_ips ila_sync]
 
 set_property -dict { 
   GENERATE_SYNTH_CHECKPOINT {1}
-} $gty_trig
+} $ila_sync
 
 ##################################################################
 

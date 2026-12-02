@@ -15,7 +15,7 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 ##################################################################
 
 # To test this script, run the following commands from Vivado Tcl console:
-# source vio_ctrl.tcl
+# source ila_c2h.tcl
 # If there is no project opened, this script will create a
 # project, but make sure you do not have an existing project
 # <./ti_test/ti_test.xpr> in the current working folder.
@@ -35,7 +35,7 @@ if { $list_projs eq "" } {
 set bCheckIPs 1
 set bCheckIPsPassed 1
 if { $bCheckIPs == 1 } {
-  set list_check_ips { xilinx.com:ip:vio:3.0 }
+  set list_check_ips { xilinx.com:ip:ila:6.2 }
   set list_ips_missing ""
   common::send_msg_id "IPS_TCL-1001" "INFO" "Checking if the following IPs exist in the project's IP catalog: $list_check_ips ."
 
@@ -58,49 +58,21 @@ if { $bCheckIPsPassed != 1 } {
 }
 
 ##################################################################
-# CREATE IP vio_ctrl
+# CREATE IP ila_c2h
 ##################################################################
 
-set vio_ctrl [create_ip -name vio -vendor xilinx.com -library ip -version 3.0 -module_name vio_ctrl]
+set ila_c2h [create_ip -name ila -vendor xilinx.com -library ip -version 6.2 -module_name ila_c2h]
 
 set_property -dict { 
-  CONFIG.C_PROBE_OUT9_WIDTH {1}
-  CONFIG.C_PROBE_OUT8_WIDTH {1}
-  CONFIG.C_PROBE_OUT7_WIDTH {2}
-  CONFIG.C_PROBE_OUT6_WIDTH {2}
-  CONFIG.C_PROBE_OUT5_WIDTH {4}
-  CONFIG.C_PROBE_OUT4_WIDTH {2}
-  CONFIG.C_PROBE_OUT3_WIDTH {2}
-  CONFIG.C_PROBE_OUT2_WIDTH {6}
-  CONFIG.C_PROBE_OUT1_WIDTH {1}
-  CONFIG.C_PROBE_OUT0_WIDTH {1}
-  CONFIG.C_PROBE_IN19_WIDTH {32}
-  CONFIG.C_PROBE_IN18_WIDTH {32}
-  CONFIG.C_PROBE_IN17_WIDTH {32}
-  CONFIG.C_PROBE_IN16_WIDTH {32}
-  CONFIG.C_PROBE_IN15_WIDTH {32}
-  CONFIG.C_PROBE_IN14_WIDTH {32}
-  CONFIG.C_PROBE_IN13_WIDTH {32}
-  CONFIG.C_PROBE_IN12_WIDTH {32}
-  CONFIG.C_PROBE_IN11_WIDTH {32}
-  CONFIG.C_PROBE_IN10_WIDTH {32}
-  CONFIG.C_PROBE_IN9_WIDTH {32}
-  CONFIG.C_PROBE_IN8_WIDTH {4}
-  CONFIG.C_PROBE_IN7_WIDTH {6}
-  CONFIG.C_PROBE_IN6_WIDTH {2}
-  CONFIG.C_PROBE_IN5_WIDTH {2}
-  CONFIG.C_PROBE_IN4_WIDTH {2}
-  CONFIG.C_PROBE_IN3_WIDTH {4}
-  CONFIG.C_PROBE_IN2_WIDTH {2}
-  CONFIG.C_PROBE_IN1_WIDTH {7}
-  CONFIG.C_PROBE_IN0_WIDTH {2}
-  CONFIG.C_NUM_PROBE_OUT {10}
-  CONFIG.C_NUM_PROBE_IN {20}
-} [get_ips vio_ctrl]
+  CONFIG.C_PROBE1_WIDTH {3}
+  CONFIG.C_PROBE0_WIDTH {64}
+  CONFIG.C_DATA_DEPTH {4096}
+  CONFIG.C_NUM_OF_PROBES {2}
+} [get_ips ila_c2h]
 
 set_property -dict { 
   GENERATE_SYNTH_CHECKPOINT {1}
-} $vio_ctrl
+} $ila_c2h
 
 ##################################################################
 

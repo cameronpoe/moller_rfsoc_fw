@@ -15,7 +15,7 @@ if { [string first $scripts_vivado_version $current_vivado_version] == -1 } {
 ##################################################################
 
 # To test this script, run the following commands from Vivado Tcl console:
-# source ila_raw.tcl
+# source vio_ti.tcl
 # If there is no project opened, this script will create a
 # project, but make sure you do not have an existing project
 # <./ti_test/ti_test.xpr> in the current working folder.
@@ -35,7 +35,7 @@ if { $list_projs eq "" } {
 set bCheckIPs 1
 set bCheckIPsPassed 1
 if { $bCheckIPs == 1 } {
-  set list_check_ips { xilinx.com:ip:ila:6.2 }
+  set list_check_ips { xilinx.com:ip:vio:3.0 }
   set list_ips_missing ""
   common::send_msg_id "IPS_TCL-1001" "INFO" "Checking if the following IPs exist in the project's IP catalog: $list_check_ips ."
 
@@ -58,23 +58,39 @@ if { $bCheckIPsPassed != 1 } {
 }
 
 ##################################################################
-# CREATE IP ila_raw
+# CREATE IP vio_ti
 ##################################################################
 
-set ila_raw [create_ip -name ila -vendor xilinx.com -library ip -version 6.2 -module_name ila_raw]
+set vio_ti [create_ip -name vio -vendor xilinx.com -library ip -version 3.0 -module_name vio_ti]
 
 set_property -dict { 
-  CONFIG.C_PROBE3_WIDTH {7}
-  CONFIG.C_PROBE2_WIDTH {7}
-  CONFIG.C_PROBE1_WIDTH {20}
-  CONFIG.C_PROBE0_WIDTH {20}
-  CONFIG.C_DATA_DEPTH {8192}
-  CONFIG.C_NUM_OF_PROBES {4}
-} [get_ips ila_raw]
+  CONFIG.C_PROBE_OUT6_WIDTH {6}
+  CONFIG.C_PROBE_OUT5_WIDTH {1}
+  CONFIG.C_PROBE_OUT4_WIDTH {1}
+  CONFIG.C_PROBE_OUT3_WIDTH {1}
+  CONFIG.C_PROBE_OUT2_WIDTH {2}
+  CONFIG.C_PROBE_OUT1_WIDTH {1}
+  CONFIG.C_PROBE_OUT0_WIDTH {1}
+  CONFIG.C_PROBE_IN11_WIDTH {16}
+  CONFIG.C_PROBE_IN10_WIDTH {16}
+  CONFIG.C_PROBE_IN9_WIDTH {32}
+  CONFIG.C_PROBE_IN8_WIDTH {32}
+  CONFIG.C_PROBE_IN7_WIDTH {32}
+  CONFIG.C_PROBE_IN6_WIDTH {32}
+  CONFIG.C_PROBE_IN5_WIDTH {1}
+  CONFIG.C_PROBE_IN4_WIDTH {20}
+  CONFIG.C_PROBE_IN3_WIDTH {6}
+  CONFIG.C_PROBE_IN2_WIDTH {6}
+  CONFIG.C_PROBE_IN1_WIDTH {7}
+  CONFIG.C_PROBE_IN0_WIDTH {2}
+  CONFIG.C_NUM_PROBE_OUT {7}
+  CONFIG.C_EN_PROBE_IN_ACTIVITY {0}
+  CONFIG.C_NUM_PROBE_IN {12}
+} [get_ips vio_ti]
 
 set_property -dict { 
   GENERATE_SYNTH_CHECKPOINT {1}
-} $ila_raw
+} $vio_ti
 
 ##################################################################
 
