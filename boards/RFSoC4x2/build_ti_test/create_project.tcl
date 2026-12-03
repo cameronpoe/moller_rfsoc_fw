@@ -32,3 +32,8 @@ set_property top ti_test_top [current_fileset]
 
 # Stamp the git hash into the bitstream USERID
 set_property STEPS.WRITE_BITSTREAM.TCL.PRE [file normalize userid.tcl] [get_runs impl_1]
+
+# Recover the high-fanout TI reset (RstPulsGen PreRst(7)) on the clk250->clk625 crossing by replication
+set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1]
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
+set_property STEPS.POST_ROUTE_PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1]
