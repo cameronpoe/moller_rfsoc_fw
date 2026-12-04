@@ -1,10 +1,10 @@
 `timescale 1ns / 1ps
 // -------------------------------------------------------------------------------------------------
-// ti_test_top: RFSoC4x2 as a TI slave (JLab TI node, step 2b)
+// ti_test_top: RFSoC4x2 as a TI slave (JLab TI node, step 2a: status TX locked to the master)
 //
 // QSFP lanes (GTY bank 128; see notes for the full map):
-//   lane 1 trigger  : RX ch3 (X0Y7) + status TX ch0 (X0Y4)   -> gty_ti, inside the TI core
-//   lane 4 FM       : RX ch0 + TX ch3 (same two channels)      -> gty_ti, unused
+//   lane 1 trigger  : RX ch3 (X0Y7) -> gty_ti; status TX ch0 (X0Y4) -> gty_ti_tx (both in the TI core)
+//   lane 4 FM       : TX ch3 (gty_ti, idle) + RX ch0 (gty_ti_tx, unused)
 //   lane 2 clock    : RX ch1 (X0Y5)                            -> gty_raw slice 0
 //   lane 3 SYNC     : RX ch2 (X0Y6)                            -> gty_raw slice 1 -> sync_sampler
 //
@@ -16,7 +16,9 @@
 //   clk250          250      MMCM(raw_rx_usrclk2 x8 / 4) -> BUFGCE_DIV /1: TI CLK250
 //   clk625          62.5     same MMCM output -> BUFGCE_DIV /4, CLR = tcsout[16]: TI CLK625
 //                            (both mirror JLab system_top.sv; CLR lets the TI's CLKRESET align it)
-//   ti_clkrcvd      62.5     trigger-lane recovered clock out of the TI core (measured only)
+//   gtgrefclk       125      same MMCM, CLKOUT1 (fine phase shift) -> BUFG -> gty_ti_tx GTGREFCLK
+//   ti_txuclk       62.5     gty_ti_tx TX user clock (CPLL from gtgrefclk), status TX
+//   ti_clkrcvd      62.5     trigger-lane recovered clock out of the TI core (RX monitors)
 //
 // Why CLK250 comes from the clock lane and not the trigger lane: TI software resets the trigger
 // MGT (TI reset reg bit 10/22, e.g. tipusResetMGT), and TrgMGT1L releases that reset with logic
@@ -24,9 +26,13 @@
 // the node would hang. On MOLLERADC the clock lane feeds the LMK, which JLab never resets; gty_raw
 // plays that role here. Nothing in the TI core can reset gty_raw.
 //
-// Limitations of this build (see notes, step 2a):
-//   * gty_ti TX runs from QPLL0 on the free-running Si5395, not locked to the master, so the
-//     status TX FIFO (fifoSyncDistr) slips: use the no-slave readout list on the master.
+// Step 2a (status TX): the GTY refclk (Si5395) is not locked to the master, so the status TX has its
+// own PLL (CPLL of X0Y4) fed from the fabric: clock lane -> MMCM -> gtgrefclk. UG578 describes
+// GTGREFCLK as for test use (jitter). Its phase can be stepped (mmcm_ps, VIO vio_ps_target).
+// vio_fake_master = 1 sends a 250 MHz clock pattern on both gty_raw TX lanes, so with the optical
+// loopback plug the board recovers its own clock lane (and SYNC idle). Keep it 0 with a real master.
+//
+// Limitations of this build:
 //   * sync_sampler's clock crossing latency may change by +-1 clk250 per reset.
 //   * The TI C2H stream (block data) only goes to an ILA; s_axis_c2h_tready = ~vio_c2h_hold.
 // -------------------------------------------------------------------------------------------------
@@ -34,7 +40,7 @@ module ti_test_top (
     // GTY reference clock (MGTREFCLK0_128, 156.25 MHz)
     input  wire       gty_refclk_p,
     input  wire       gty_refclk_n,
-    // gty_ti serial pins: [0] = ch0 (X0Y4), [1] = ch3 (X0Y7)
+    // gty_ti_tx = [0] ch0 (X0Y4), gty_ti = [1] ch3 (X0Y7)
     input  wire [1:0] gtyrxp_in,      // [1] trigger from master, [0] lane 4 (unused)
     input  wire [1:0] gtyrxn_in,
     output wire [1:0] gtytxp_out,     // [0] status to master, [1] lane 4 (idle 0x50BC)
@@ -42,7 +48,7 @@ module ti_test_top (
     // gty_raw serial pins: [0] = ch1 (X0Y5, clock lane), [1] = ch2 (X0Y6, SYNC lane)
     input  wire [1:0] raw_gtyrxp_in,
     input  wire [1:0] raw_gtyrxn_in,
-    output wire [1:0] raw_gtytxp_out, // unused lanes: send zeros
+    output wire [1:0] raw_gtytxp_out, // zeros, or the fake-master clock pattern
     output wire [1:0] raw_gtytxn_out,
     // QSFP sideband
     output wire       qsfp_resetl,
@@ -162,6 +168,13 @@ module ti_test_top (
     wire       vio_c2h_hold;         // 1 = s_axis_c2h_tready low (TI block data held back)
     wire       vio_sync_align;       // rising edge = sync_sampler re-acquire
     wire [5:0] vio_raw_loopback;     // 3 bits per gty_raw slice (000 = normal)
+    wire        vio_tx_reset;        // hold gty_ti_tx in reset
+    wire        vio_fake_master;     // 1 = clock pattern on both gty_raw TX lanes (loopback plug only)
+    wire [3:0]  vio_txprbssel;       // gty_ti_tx TX pattern (0 = data, 1 = PRBS-7)
+    wire        vio_txprbsforceerr;  // rising edge = one forced PRBS error
+    wire [3:0]  vio_rxprbssel;       // gty_ti RX checker (0 = off, 1 = PRBS-7)
+    wire        vio_cnt_clr;         // clears the RX error counters and the PRBS checker
+    wire [15:0] vio_ps_target;       // gtgrefclk phase, signed steps of 17.857 ps
 
     // ---------------------------------------------------------------------------------------------
     // gty_raw: clock lane (slice 0) and SYNC lane (slice 1), 2.5 Gb/s raw, 20 bits at 125 MHz.
@@ -177,6 +190,13 @@ module ti_test_top (
     wire [1:0]  raw_rxprbserr, raw_rxprbslocked;
     wire [5:0]  raw_rxbufstatus;
     wire [3:0]  raw_txbufstatus;
+
+    // Fake master: 1111100000 at 2.5 Gb/s = 250 MHz, on both lanes (default off = zeros)
+    wire       fake_master;
+    reg [39:0] raw_txdata = 40'd0;
+    sync_bits #(.W (1)) u_s_fake (.clk (raw_tx_usrclk2), .d (vio_fake_master), .q (fake_master));
+    always @(posedge raw_tx_usrclk2)
+        raw_txdata <= fake_master ? {4{10'b1111100000}} : 40'd0;
 
     gty_raw u_gty_raw (
         // user clocking: hold each BUFG_GT in reset until that direction's PMA reset is done
@@ -203,7 +223,7 @@ module ti_test_top (
         .gtwiz_reset_rx_done_out            (raw_rx_done),
 
         // data: TX of ch1/ch2 carries QSFP lanes 3/2 to the master, which ignores them
-        .gtwiz_userdata_tx_in               (40'd0),
+        .gtwiz_userdata_tx_in               (raw_txdata),
         .gtwiz_userdata_rx_out              (raw_rxdata),
 
         // CPLL reference and the CPLL calibration DRP clock (= free-run clock, as configured)
@@ -248,23 +268,70 @@ module ti_test_top (
     wire        clk250, clk625;
     wire [16:1] tcsout, genoutp;
 
-    MMCME4_BASE #(
-        .CLKIN1_PERIOD    (8.000),
-        .DIVCLK_DIVIDE    (1),
-        .CLKFBOUT_MULT_F  (8.000),
-        .CLKOUT0_DIVIDE_F (4.000)
+    // CLKOUT1 = 125 MHz for GTGREFCLK, with dynamic fine phase shift. CLKOUT0 (clk250) does not move.
+    wire        mmcm_clk125, gtgrefclk;
+    wire        psen, psincdec, psdone, ps_moving;
+    wire [15:0] ps_pos;
+    wire        mmcm_locked_pl;      // mmcm_locked in pl_clk0
+
+    MMCME4_ADV #(
+        .CLKIN1_PERIOD        (8.000),
+        .DIVCLK_DIVIDE        (1),
+        .CLKFBOUT_MULT_F      (8.000),
+        .CLKOUT0_DIVIDE_F     (4.000),
+        .CLKOUT1_DIVIDE       (8),
+        .CLKOUT1_USE_FINE_PS  ("TRUE")
     ) u_mmcm (
         .CLKIN1   (raw_rx_usrclk2),
+        .CLKIN2   (1'b0),
+        .CLKINSEL (1'b1),
         .CLKFBIN  (mmcm_clkfb),
         .CLKFBOUT (mmcm_clkfb),
         .CLKFBOUTB(),
         .CLKOUT0  (mmcm_clk250),
-        .CLKOUT0B (), .CLKOUT1 (), .CLKOUT1B (), .CLKOUT2 (), .CLKOUT2B (),
-        .CLKOUT3  (), .CLKOUT3B (), .CLKOUT4 (), .CLKOUT5 (), .CLKOUT6 (),
+        .CLKOUT0B (),
+        .CLKOUT1  (mmcm_clk125),
+        .CLKOUT1B (), .CLKOUT2 (), .CLKOUT2B (), .CLKOUT3 (), .CLKOUT3B (),
+        .CLKOUT4  (), .CLKOUT5 (), .CLKOUT6 (),
+        .PSCLK    (pl_clk0),
+        .PSEN     (psen),
+        .PSINCDEC (psincdec),
+        .PSDONE   (psdone),
+        .CDDCREQ  (1'b0), .CDDCDONE (),
+        .DADDR    (7'd0), .DCLK (1'b0), .DEN (1'b0), .DI (16'd0), .DWE (1'b0), .DO (), .DRDY (),
+        .CLKFBSTOPPED (), .CLKINSTOPPED (),
         .LOCKED   (mmcm_locked),
         .PWRDWN   (1'b0),
         .RST      (~raw_rx_active | vio_mmcm_reset)
     );
+
+    BUFG u_gtgref_buf (.I (mmcm_clk125), .O (gtgrefclk));
+
+    sync_bits #(.W (1)) u_s_lock (.clk (pl_clk0), .d (mmcm_locked), .q (mmcm_locked_pl));
+
+    mmcm_ps #(.W (16)) u_mmcm_ps (
+        .clk      (pl_clk0),
+        .locked   (mmcm_locked_pl),
+        .target   (vio_ps_target),
+        .pos      (ps_pos),
+        .moving   (ps_moving),
+        .psen     (psen),
+        .psincdec (psincdec),
+        .psdone   (psdone)
+    );
+
+    // gty_ti_tx reset: until the MMCM has been locked for ~1 ms, again whenever it loses lock, or VIO
+    wire        tx_hold_fr;          // request, clk_freerun domain
+    reg  [15:0] tx_rst_cnt = 16'd0;
+    reg         tx_rst     = 1'b1;
+    sync_bits #(.W (1)) u_s_txhold (.clk (clk_freerun), .d (~mmcm_locked | vio_tx_reset), .q (tx_hold_fr));
+    always @(posedge clk_freerun) begin
+        if (tx_hold_fr | por)
+            tx_rst_cnt <= 16'd0;
+        else if (!tx_rst_cnt[15])
+            tx_rst_cnt <= tx_rst_cnt + 16'd1;
+        tx_rst <= ~tx_rst_cnt[15];
+    end
 
     BUFGCE_DIV #(.BUFGCE_DIVIDE (1)) u_clk250_buf (
         .I (mmcm_clk250), .CE (1'b1), .CLR (1'b0),       .O (clk250));
@@ -298,7 +365,22 @@ module ti_test_top (
     // ---------------------------------------------------------------------------------------------
     // TI node (JLab TInode via tinode_wrapper; sources in the private rfsoc_tinode repo)
     // ---------------------------------------------------------------------------------------------
-    wire        ti_clkrcvd;
+    wire        ti_clkrcvd, ti_txuclk;
+    wire [7:0]  ti_txstat;           // {pwrgood, active, prgdivdone, pmadone, bberr, bbdone, txdone, cplllock}
+    wire [31:0] ti_rxmon;            // bit map in TrgMGT1L.vhd
+
+    // PRBS controls into their user clock domains (quasi-static)
+    wire [3:0]  txprbssel, rxprbssel;
+    wire        txfe, rx_cnt_clr;
+    reg         txfe_d = 1'b0, txprbsferr = 1'b0;
+    sync_bits #(.W (4)) u_s_txprbs (.clk (ti_txuclk),  .d (vio_txprbssel),      .q (txprbssel));
+    sync_bits #(.W (1)) u_s_txfe   (.clk (ti_txuclk),  .d (vio_txprbsforceerr), .q (txfe));
+    sync_bits #(.W (4)) u_s_rxprbs (.clk (ti_clkrcvd), .d (vio_rxprbssel),      .q (rxprbssel));
+    sync_bits #(.W (1)) u_s_cntclr (.clk (ti_clkrcvd), .d (vio_cnt_clr),        .q (rx_cnt_clr));
+    always @(posedge ti_txuclk) begin
+        txfe_d     <= txfe;
+        txprbsferr <= txfe & ~txfe_d;
+    end
     wire [63:0] c2h_tdata;
     wire [7:0]  c2h_tkeep;
     wire        c2h_tvalid, c2h_tlast;
@@ -317,6 +399,16 @@ module ti_test_top (
         .TI1FMTX_P        (gtytxp_out[1]),  // ch3 TX: lane 4, idle
         .TI1FMTX_N        (gtytxn_out[1]),
         .CLKRCVD          (ti_clkrcvd),
+        // status TX on CPLL / GTGREFCLK, monitors
+        .TxGRefClk        (gtgrefclk),
+        .TxRst            (tx_rst),
+        .TxPrbsSel        (txprbssel),
+        .TxPrbsFErr       (txprbsferr),
+        .StTxUClk         (ti_txuclk),
+        .TxStat           (ti_txstat),
+        .RxPrbsSel        (rxprbssel),
+        .RxPrbsCRst       (rx_cnt_clr),
+        .RxMon            (ti_rxmon),
         // SYNC lane from sync_sampler
         .TI1SYNC_BIT      (sync_bit),
         .TI1SYNC_RDY      (sync_ready),
@@ -374,12 +466,41 @@ module ti_test_top (
     // ---------------------------------------------------------------------------------------------
     // Frequency counters: counts per 1 s gate of pl_clk0 (125,000,000 cycles) = Hz
     // ---------------------------------------------------------------------------------------------
-    wire [31:0] f_refclk, f_rawrx, f_clk250, f_clkrcvd;
+    wire [31:0] f_refclk, f_rawrx, f_clk250, f_clkrcvd, f_gtgref, f_txusr;
 
     freq_counter #(.GATE (125000000)) u_f_refclk  (.ref_clk (pl_clk0), .meas_clk (refclk_fabric),  .freq (f_refclk));
     freq_counter #(.GATE (125000000)) u_f_rawrx   (.ref_clk (pl_clk0), .meas_clk (raw_rx_usrclk2), .freq (f_rawrx));
     freq_counter #(.GATE (125000000)) u_f_clk250  (.ref_clk (pl_clk0), .meas_clk (clk250),         .freq (f_clk250));
     freq_counter #(.GATE (125000000)) u_f_clkrcvd (.ref_clk (pl_clk0), .meas_clk (ti_clkrcvd),     .freq (f_clkrcvd));
+
+    freq_counter #(.GATE (125000000)) u_f_gtgref  (.ref_clk (pl_clk0), .meas_clk (gtgrefclk),      .freq (f_gtgref));
+    freq_counter #(.GATE (125000000)) u_f_txusr   (.ref_clk (pl_clk0), .meas_clk (ti_txuclk),      .freq (f_txusr));
+
+    // ---------------------------------------------------------------------------------------------
+    // Trigger RX monitor counters (ti_clkrcvd domain). With the loopback plug this RX sees our own
+    // status TX. err_8b10b: words with a disparity or not-in-table error (meaningless during PRBS);
+    // err_prbs: cycles with RXPRBSERR; rx_status: words without K characters (status words).
+    // Clear (vio_cnt_clr 1 -> 0) after any reset or mode change.
+    // ---------------------------------------------------------------------------------------------
+    reg  [31:0] c_8b10b = 32'd0, c_prbs = 32'd0, c_status = 32'd0;
+    always @(posedge ti_clkrcvd) begin
+        if (rx_cnt_clr) begin
+            c_8b10b  <= 32'd0;
+            c_prbs   <= 32'd0;
+            c_status <= 32'd0;
+        end else begin
+            if (|ti_rxmon[21:18])      c_8b10b  <= c_8b10b  + 32'd1;
+            if (ti_rxmon[24])          c_prbs   <= c_prbs   + 32'd1;
+            if (ti_rxmon[17:16] == 0)  c_status <= c_status + 32'd1;
+        end
+    end
+    wire [31:0] err_8b10b, err_prbs, rx_status;
+    xpm_cdc_gray #(.DEST_SYNC_FF (4), .REG_OUTPUT (1), .WIDTH (32)) u_c_8b10b (
+        .src_clk (ti_clkrcvd), .src_in_bin (c_8b10b),  .dest_clk (pl_clk0), .dest_out_bin (err_8b10b));
+    xpm_cdc_gray #(.DEST_SYNC_FF (4), .REG_OUTPUT (1), .WIDTH (32)) u_c_prbs (
+        .src_clk (ti_clkrcvd), .src_in_bin (c_prbs),   .dest_clk (pl_clk0), .dest_out_bin (err_prbs));
+    xpm_cdc_gray #(.DEST_SYNC_FF (4), .REG_OUTPUT (1), .WIDTH (32)) u_c_status (
+        .src_clk (ti_clkrcvd), .src_in_bin (c_status), .dest_clk (pl_clk0), .dest_out_bin (rx_status));
 
     // ---------------------------------------------------------------------------------------------
     // Status into pl_clk0 (quasi-static; for the VIO only)
@@ -402,6 +523,21 @@ module ti_test_top (
     sync_bits #(.W (6))  u_s_rxbuf (.clk (pl_clk0), .d (raw_rxbufstatus), .q (s_raw_rxbuf));
     sync_bits #(.W (21)) u_s_sync  (.clk (pl_clk0), .d ({sync_ready, sync_status}),
                                     .q ({s_sync_rdy, s_sync}));
+    wire [8:0]  s_tx;         // {ps_moving, pwrgood, active, prgdivdone, pmadone, bberr, bbdone, txdone, cplllock}
+    wire [6:0]  s_rx;         // {bberr, bbdone, qpll0lock, rxdone, cdrlock, aligned, prbslocked}
+    wire [7:0]  s_txstat;     // ti_txstat
+    reg         cpll_d = 1'b0;
+    reg  [15:0] tx_unlocks = 16'd0;   // CPLL lock losses since vio_cnt_clr
+    sync_bits #(.W (8))  u_s_tx    (.clk (pl_clk0), .d (ti_txstat), .q (s_txstat));
+    sync_bits #(.W (7))  u_s_rx    (.clk (pl_clk0), .d (ti_rxmon[31:25]), .q (s_rx));
+    assign s_tx = {ps_moving, s_txstat};
+    always @(posedge pl_clk0) begin
+        cpll_d <= s_txstat[0];
+        if (vio_cnt_clr)
+            tx_unlocks <= 16'd0;
+        else if (cpll_d & ~s_txstat[0])
+            tx_unlocks <= tx_unlocks + 16'd1;
+    end
     sync_bits #(.W (32)) u_s_ti    (.clk (pl_clk0), .d ({genoutp, tcsout}), .q ({s_genoutp, s_tcsout}));
 
     // ---------------------------------------------------------------------------------------------
@@ -421,13 +557,29 @@ module ti_test_top (
         .probe_in9  (f_clkrcvd),
         .probe_in10 (s_genoutp),
         .probe_in11 (s_tcsout),
+        .probe_in12 (s_tx),               // good = 0x0F7 (bberr 0, not moving)
+        .probe_in13 (s_rx),               // good = 0x3E, 0x3F with PRBS locked
+        .probe_in14 (f_gtgref),
+        .probe_in15 (f_txusr),
+        .probe_in16 (err_8b10b),
+        .probe_in17 (err_prbs),
+        .probe_in18 (rx_status),
+        .probe_in19 (ps_pos),
+        .probe_in20 (tx_unlocks),
         .probe_out0 (vio_raw_reset_all),
         .probe_out1 (vio_raw_reset_rx),
         .probe_out2 (vio_raw_rxcdrhold),
         .probe_out3 (vio_mmcm_reset),
         .probe_out4 (vio_c2h_hold),
         .probe_out5 (vio_sync_align),
-        .probe_out6 (vio_raw_loopback)
+        .probe_out6 (vio_raw_loopback),
+        .probe_out7 (vio_tx_reset),
+        .probe_out8 (vio_fake_master),
+        .probe_out9 (vio_txprbssel),
+        .probe_out10 (vio_txprbsforceerr),
+        .probe_out11 (vio_rxprbssel),
+        .probe_out12 (vio_cnt_clr),
+        .probe_out13 (vio_ps_target)
     );
 
     // SYNC and clock lanes as received (same view as the stage 2 captures)
@@ -444,6 +596,13 @@ module ti_test_top (
         .probe0 (genoutp),                // [2] readout trigger
         .probe1 (tcsout),                 // [3] SyncReset
         .probe2 ({sync_ready, sync_bit})
+    );
+
+    // Trigger RX words as received (from the master, or our own status TX through the plug)
+    ila_rxm u_ila_rxm (
+        .clk    (ti_clkrcvd),
+        .probe0 (ti_rxmon[15:0]),
+        .probe1 (ti_rxmon[26:16])         // {aligned, prbslocked, prbserr, comma, nit, disp, K}
     );
 
     // TI block data stream

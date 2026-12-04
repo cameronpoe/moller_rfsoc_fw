@@ -9,11 +9,13 @@
 # groups), the TI core's clock domains are declared asynchronous here. Groups:
 #   PS:      pl_clk0 (+ clk_freerun)                       TI register clock (CLKReg), ClkPrg
 #   TI:      gty_raw RX user clock, clk250, clk625         TI logic (from the clock lane)
+#            + gtgrefclk (drives only GTGREFCLK and a frequency counter)
 #   TI RX:   gty_ti RX user clock (trigger lane, CLKRCVD)  TrgMGT1L RX side of fifoSyncDistr
-#   TI TX:   gty_ti TX user clock                          TrgMGT1L TX side of fifoSyncDistr
+#   TI TX:   gty_ti_tx TX user clock (CPLL from gtgrefclk)  TrgMGT1L TX side of fifoSyncDistr
+#            (locked to TI in frequency, but its phase is adjustable, so still treated as asynchronous)
 # After synthesis, check with report_clocks / report_clock_interaction that every group is non-empty.
 set clk_ps    [get_clocks -include_generated_clocks clk_pl_0]
-set clk_ti    [get_clocks -of_objects [get_nets {raw_rx_usrclk2 clk250 clk625}]]
+set clk_ti    [get_clocks -of_objects [get_nets {raw_rx_usrclk2 clk250 clk625 gtgrefclk}]]
 set clk_ti_rx [get_clocks -of_objects [get_nets ti_clkrcvd]]
-set clk_ti_tx [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */TI1_TRx0y14/gtwiz_userclk_tx_usrclk2_out[0]}]]
+set clk_ti_tx [get_clocks -of_objects [get_pins -hier -filter {NAME =~ */TI1_TX_CPLL/gtwiz_userclk_tx_usrclk2_out[0]}]]
 set_clock_groups -asynchronous -group $clk_ps -group $clk_ti -group $clk_ti_rx -group $clk_ti_tx

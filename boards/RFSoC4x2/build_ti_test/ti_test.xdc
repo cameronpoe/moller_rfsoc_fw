@@ -10,7 +10,7 @@ set_property PACKAGE_PIN AA33 [get_ports gty_refclk_p]
 create_clock -period 6.400 -name gty_refclk [get_ports gty_refclk_p]
 
 # GTY serial pins (RX/TX of X0Y4..X0Y7) need no constraints here: the wizards' own XDCs
-# (gty_ti inside the TI core: X0Y4 + X0Y7; gty_raw: X0Y5 + X0Y6) place the GT channels (LOC),
+# (TI core: gty_ti X0Y7, gty_ti_tx X0Y4; gty_raw: X0Y5 + X0Y6) place the GT channels (LOC),
 # and GT pins are fixed to their channel.
 
 # -------------------------------------------------------------------------------------------------
