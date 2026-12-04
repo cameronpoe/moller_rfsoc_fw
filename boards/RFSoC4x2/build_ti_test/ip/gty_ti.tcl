@@ -64,7 +64,8 @@ if { $bCheckIPsPassed != 1 } {
 set gty_ti [create_ip -name gtwizard_ultrascale -vendor xilinx.com -library ip -version 1.7 -module_name gty_ti]
 
 set_property -dict { 
-  CONFIG.CHANNEL_ENABLE {X0Y7 X0Y4}
+  CONFIG.CHANNEL_ENABLE {X0Y7}
+  CONFIG.TX_MASTER_CHANNEL {X0Y7}
   CONFIG.RX_MASTER_CHANNEL {X0Y7}
   CONFIG.RX_PPM_OFFSET {100}
   CONFIG.INS_LOSS_NYQ {3}
@@ -90,7 +91,7 @@ set_property -dict {
   CONFIG.RX_CC_K_0_0 {false}
   CONFIG.RX_CC_VAL_0_1 {00000000}
   CONFIG.RX_CC_K_0_1 {false}
-  CONFIG.ENABLE_OPTIONAL_PORTS {loopback_in rxcdrhold_in qpll0lock_out rxcdrlock_out}
+  CONFIG.ENABLE_OPTIONAL_PORTS {loopback_in rxcdrhold_in rxprbscntreset_in rxprbssel_in qpll0lock_out rxcdrlock_out rxprbserr_out rxprbslocked_out}
   CONFIG.RX_REFCLK_SOURCE {}
   CONFIG.TX_REFCLK_SOURCE {}
   CONFIG.LOCATE_TX_USER_CLOCKING {CORE}
